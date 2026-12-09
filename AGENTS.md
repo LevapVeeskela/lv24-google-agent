@@ -1,0 +1,34 @@
+# lv24-google-agent — project rules
+
+Purpose: research CLI for Google AI Mode (`udm=50`) and a local computer-tool
+loop. This is an unofficial client, not a Google API integration.
+
+## Layout
+
+- `main/` — repository with the CLI, tests and docs.
+- `ideas/` — research material and screenshots (outside the repo).
+- `tmp/` — throwaway captures, profiles and logs (outside the repo).
+
+## Rules
+
+- Never commit `.gagent/`, cookies, `reqpld` values, account data or unredacted
+  HAR captures. Cookie values are credentials.
+- Do not add CAPTCHA solving, headless evasion or account rotation. Stop and
+  report when Google returns a bot check.
+- `shell` and `write_file` require `--yes`; keep that gate. Do not remove it to
+  make a demo simpler.
+- Tests must not contact Google; use fixtures and a fake `askFn`.
+- Keep the HTTP flow and the browser flow separate. `ask` is HTTP; a future
+  `--browser` fallback must not leak into the default path.
+- When changing tokens/HTML extraction, update `docs/protocol.md` and
+  `docs/feasibility.md`.
+- Do not store prompts or answers with personal data in the repo.
+
+## Verification
+
+```powershell
+npm test
+node src/cli.mjs ask --json "Скажи одно слово: привет"
+```
+
+`ask` requires a valid `.gagent/cookies.json` from `node src/cli.mjs auth`.

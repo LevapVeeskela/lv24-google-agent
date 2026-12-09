@@ -1,0 +1,23 @@
+{
+  "name": "lv24-google-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Browserless CLI client for Google AI Mode (udm=50) with a local computer-tool loop prototype",
+  "type": "module",
+  "bin": {
+    "gagent": "./src/cli.mjs"
+  },
+  "scripts": {
+    "auth": "node src/cli.mjs auth",
+    "ask": "node src/cli.mjs ask",
+    "agent": "node src/cli.mjs agent",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "node-html-parser": "^9.0.17"
+  }
+}

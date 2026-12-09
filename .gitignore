@@ -1,0 +1,6 @@
+node_modules/
+.gagent/
+tmp/
+coverage/
+*.log
+.DS_Store
