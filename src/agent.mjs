@@ -1,12 +1,12 @@
-import { executeTool, TOOL_NAMES } from './tools.mjs';
+import { executeTool, TOOL_NAMES, redactDeep } from './tools.mjs';
 
 const SYSTEM_PROMPT = `Ты — локальный компьютерный помощник. Ты можешь вызывать инструменты на этом компьютере.
 
 Доступные инструменты:
 - shell: {"command":"PowerShell-команда","timeoutMs":30000}
-- read_file: {"path":"C:\\\\path\\\\file.txt"}
-- write_file: {"path":"C:\\\\path\\\\file.txt","content":"..."}
-- list_dir: {"path":"C:\\\\path"}
+- read_file: {"path":"путь\\\\к\\\\файлу.txt"}
+- write_file: {"path":"путь\\\\к\\\\файлу.txt","content":"..."}
+- list_dir: {"path":"путь\\\\к\\\\папке"}
 - open_url: {"url":"https://example.com"}
 
 Правила:
@@ -15,7 +15,11 @@ const SYSTEM_PROMPT = `Ты — локальный компьютерный по
 3. Когда задача выполнена, ответь: {"final":"краткий итог для пользователя"}.
 4. Не выдумывай результаты инструментов. После вызова жди сообщение TOOL_RESULT.
 5. Не выполняй деструктивные или необратимые действия без явной необходимости.
-6. Если для задачи не хватает прав или данных, верни {"final":"..."} с объяснением.`;
+6. Если для задачи не хватает прав или данных, верни {"final":"..."} с объяснением.
+7. read_file, write_file и list_dir работают только внутри рабочей папки. Пути с .. за её пределы и абсолютные пути снаружи будут отклонены. read_file не читает файлы больше 2 МиБ.
+8. Аргументы проверяются строго: обязательные поля, типы, без лишних полей. Ошибка вернётся в TOOL_RESULT — исправь вызов.
+9. shell — не песочница: команда выполняется с правами пользователя. Очевидно деструктивные команды (format, diskpart, Remove-Item -Recurse, rd /s /q, shutdown, reg delete, bcdedit и подобные) блокируются и вернут ошибку. Не пытайся обойти блокировку — объясни ситуацию пользователю.
+10. shell, write_file и open_url требуют разрешения оператора (--yes); без него вернётся Confirmation required. open_url принимает только http(s) URL без встроенных учётных данных. timeoutMs ограничен диапазоном 1000–120000 мс.`;
 
 function buildPrompt(task, history) {
   const header = `${SYSTEM_PROMPT}\n\nЗАДАЧА:\n${task}\n\nИСТОРИЯ:`;
@@ -68,9 +72,15 @@ export async function runAgent(task, options = {}) {
     yes = false,
     maxSteps = 6,
     cwd = process.cwd(),
-    onStep = () => {}
+    onStep = () => {},
+    allowDestructive = false,
+    allowOpen = false,
+    auditLog = true
   } = options;
   if (typeof askFn !== 'function') throw new Error('runAgent requires askFn');
+  if (!Number.isInteger(maxSteps) || maxSteps < 1) {
+    throw new Error('runAgent: maxSteps must be a positive integer');
+  }
   const history = [];
   let invalid = 0;
 
@@ -95,20 +105,25 @@ export async function runAgent(task, options = {}) {
     }
 
     if (!TOOL_NAMES.includes(call.tool)) {
-      history.push(`STEP ${step}: MODEL: ${JSON.stringify(call)}\nSYSTEM: Неизвестный инструмент. Используй один из: ${TOOL_NAMES.join(', ')}.`);
+      history.push(`STEP ${step}: MODEL: ${JSON.stringify(redactDeep(call))}\nSYSTEM: Неизвестный инструмент. Используй один из: ${TOOL_NAMES.join(', ')}.`);
       continue;
     }
 
-    const toolResult = await executeTool(call, { yes, cwd });
+    const rawArgs = call.args ?? {};
+    const toolResult = await executeTool(
+      { tool: call.tool, args: rawArgs },
+      { yes, cwd, allowDestructive, allowOpen, auditLog }
+    );
+    const displayArgs = redactDeep(rawArgs);
     const record = {
       step,
       tool: call.tool,
-      args: call.args ?? {},
+      args: displayArgs,
       result: toolResult
     };
     onStep(record);
     history.push(
-      `STEP ${step}: MODEL: ${JSON.stringify({ tool: call.tool, args: call.args ?? {} })}\nTOOL_RESULT: ${JSON.stringify(toolResult)}`
+      `STEP ${step}: MODEL: ${JSON.stringify({ tool: call.tool, args: displayArgs })}\nTOOL_RESULT: ${JSON.stringify(toolResult)}`
     );
   }
 

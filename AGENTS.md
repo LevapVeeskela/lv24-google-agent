@@ -28,7 +28,11 @@ loop. This is an unofficial client, not a Google API integration.
 
 ```powershell
 npm test
+node src/cli.mjs doctor
 node src/cli.mjs ask --json "Скажи одно слово: привет"
+node src/cli.mjs ask --browser --json "Объясни в двух предложениях, что такое фотосинтез."
 ```
 
-`ask` requires a valid `.gagent/cookies.json` from `node src/cli.mjs auth`.
+`ask`/`chat`/`agent` require a valid `.gagent/cookies.json` from
+`node src/cli.mjs auth`; `ask --browser` uses its own Chrome profile.
+Do not sign in to the AI Mode auth profile.

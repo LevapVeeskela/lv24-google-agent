@@ -53,8 +53,11 @@ Accept-Language: ru-RU,ru;q=0.9,en;q=0.8
 Cookie: <real Google cookie jar>
 ```
 
-Response: `200 text/html`, about 120-125 KB, containing the answer inside
-`<span data-subtree="aimfl">...</span>` (often nested in chat UI markup).
+Response: `200 text/html`, about 120-125 KB. The **full answer** is in
+`[data-subtree="aimc"]`; `[data-subtree="aimfl"]` is only the highlighted
+first phrase (for example `Фотосинтез — это`). The static fragment can be a
+streamed shell: the answer text may sit outside the `aimc` subtree in the raw
+HTML, so the parser uses a text fallback anchored on the `aimfl` text/heading.
 
 If `_xsrf` is omitted or the `folif` token is used instead of the `folwr`
 token, the endpoint returns `400 Bad Request`.
@@ -114,7 +117,8 @@ Cookie file: `.gagent/cookies.json` (gitignored). Treat it as a credential.
 
 | Marker | Meaning |
 |---|---|
-| `data-subtree="aimfl"` | answer text subtree |
+| `data-subtree="aimc"` | full answer container |
+| `data-subtree="aimfl"` | highlighted first phrase (not the whole answer) |
 | `data-key="aimhl"` | answer highlight/placeholder |
 | `data-async-elrc` | async conversation token |
 | `data-xsrf-folif-token` | XSRF for `folif` |
@@ -130,7 +134,7 @@ Cookie file: `.gagent/cookies.json` (gitignored). Treat it as a credential.
 | `400` from `/async/folif` | wrong `elrc`/conversation state |
 | 96-97 KB search page, no tokens | consent/cookie set incomplete |
 | `/sorry/index?...` | bot detection (headless/fresh profile or flagged IP) |
-| Empty answer / no `aimfl` | Google changed markup or refused the query |
+| Empty answer / no `aimc`+`aimfl` | Google changed markup or refused the query |
 
 ## Safety notes
 

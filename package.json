@@ -10,7 +10,9 @@
   "scripts": {
     "auth": "node src/cli.mjs auth",
     "ask": "node src/cli.mjs ask",
+    "chat": "node src/cli.mjs chat",
     "agent": "node src/cli.mjs agent",
+    "doctor": "node src/cli.mjs doctor",
     "test": "node --test"
   },
   "engines": {

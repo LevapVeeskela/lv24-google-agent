@@ -3,4 +3,10 @@ node_modules/
 tmp/
 coverage/
 *.log
+*.har
+*.bak
+*.zip
+.env
+.env.*
+!.env.example
 .DS_Store

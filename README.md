@@ -17,7 +17,13 @@ client of a Google web product. Read the risks before using it as a daily tool.
   (`{"tool":"shell","args":{"command":"Get-Date"}}` was returned verbatim).
   Tools: `shell`, `read_file`, `write_file`, `list_dir`, `open_url`.
   Side-effect tools require `--yes`.
-- `agent --json` and `ask --json` for machine-readable output.
+- `chat`: stateful multi-turn chat via `folif`; the second turn remembers the
+  server-side context. Falls back to stateless `ask` if the session expires.
+- `ask --browser`: CDP fallback that drives a real Chrome tab; useful when the
+  HTTP flow is challenged. Extracts the full answer from `aimc`, not only the
+  `aimfl` highlight.
+- `doctor`: local checks for Node, cookies, Chrome, `pwsh` and the data dir.
+- `agent --json`, `ask --json` and `chat --json` for machine-readable output.
 
 ## What does not work / limits
 
@@ -25,7 +31,8 @@ client of a Google web product. Read the risks before using it as a daily tool.
   cookies produced by a real Chrome load. A bare Node `SOCS`+`NID` bootstrap
   returns a 96 KB non-AI page. The exact set varies: the `auth` profile
   produced 3 cookies (`SEARCH_SAMESITE`, `AEC`, `__Secure-ENID`) and worked;
-  another profile produced 6 (`+ SOCS`, `DV`, `__Secure-STRP`, `NID`).
+  another profile produced 6 (`SEARCH_SAMESITE`, `AEC`, `SOCS`, `DV`,
+  `__Secure-STRP`, `NID`, without `__Secure-ENID`).
 - **Headless Chrome is blocked** in the tested environment: a fresh headless
   profile got Google's "unusual traffic" page. Use the visible `auth` browser.
 - **No native function calling.** AI Mode has no API for local tools; the
@@ -36,16 +43,18 @@ client of a Google web product. Read the risks before using it as a daily tool.
   implemented by this CLI, not by Google.
 - **ToS / bot protection.** Automated access to Google Search/AI Mode can hit
   CAPTCHA, rate limits or account restrictions. This is not a supported API.
-- **Fragile internals.** Token names and HTML markers (`data-subtree="aimfl"`,
-  `folwr`, `_xsrf`, `garc`) are web internals and can change without notice.
+- **Fragile internals.** Token names and HTML markers (`data-subtree="aimc"`,
+  `aimfl`, `folwr`, `folif`, `_xsrf`, `garc`, `mstk`, `elrc`) are web internals
+  and can change without notice.
 - **Privacy.** Prompts and tool results are sent to Google. Do not send
   secrets, tokens, personal data or confidential code.
 
 ## Requirements
 
 - Node.js 22+ (tested on Node 24).
-- Google Chrome installed (only for `auth`).
-- Windows is the primary target; the shell tool uses `pwsh`.
+- Google Chrome installed (`auth` and `ask --browser`).
+- PowerShell 7 (`pwsh`) on Windows for the shell tool.
+- Windows is the primary target; other platforms need a shell/tool adjustment.
 
 ## Quick start
 
@@ -63,33 +72,59 @@ npm run ask -- "Кто изобрёл телефон? Ответь в двух �
 # 3. JSON output
 npm run ask -- --json "Скажи одно слово: привет"
 
-# 4. Local tool loop (side-effect tools require --yes)
+# 4. Stateful chat (folif); /new clears, /exit quits
+npm run chat
+
+# 5. Browser/CDP fallback
+npm run ask -- --browser "Объясни в трёх предложениях, что такое фотосинтез."
+
+# 6. Local tool loop (side-effect tools require --yes)
 npm run agent -- --yes "Узнай текущую дату через PowerShell и ответь одним предложением."
 
-# 5. Read-only agent (shell/write are refused, read-only tools still work)
+# 7. Read-only agent (shell/write are refused, read-only tools still work)
 npm run agent -- "Прочитай package.json и скажи имя пакета."
+
+# 8. Local diagnostics, no Google request
+npm run doctor -- --json
 ```
 
 The `auth` window is visible on purpose. If Google shows a consent screen or a
 CAPTCHA, resolve it in that window before the configured wait expires
-(`--wait 20000`).
+(`--wait 20000`). `auth` keeps only anonymous Google cookies and drops account
+cookies (`SID`, `HSID`, `SSID`, `APISID`, `SAPISID`, ...); do not sign in to the
+AI Mode profile. Warnings are printed and included in `--json`.
 
 ## How it works (short)
 
 ```
 GET /search?q=<prompt>&udm=50&hl=ru          -> page shell + tokens
 GET /async/folwr?...&async=_fmt:adl,_xsrf:X  -> answer HTML fragment
-extract [data-subtree*="aimfl"]              -> answer text
+extract full answer from [data-subtree="aimc"] (aimfl is only the highlight)
 ```
+
+For `chat`, the first turn uses `/async/folif` with `elrc`; follow-ups add the
+rotating `mstk` and `cs=0&csuir=0`. The server keeps the context, so the client
+does not resend the transcript.
 
 The page must be loaded with a real Google cookie set. Observed sets range
 from 3 cookies (`SEARCH_SAMESITE`, `AEC`, `__Secure-ENID`) to 6
-(`+ SOCS`, `DV`, `__Secure-STRP`, `NID`) depending on the profile and consent
+(`SEARCH_SAMESITE`, `AEC`, `SOCS`, `DV`, `__Secure-STRP`, `NID`, without
+`__Secure-ENID`) depending on the profile and consent
 state. Values are stored only in `.gagent/cookies.json`, which is gitignored.
 
 See [docs/feasibility.md](docs/feasibility.md),
 [docs/protocol.md](docs/protocol.md) and
 [docs/architecture.md](docs/architecture.md).
+
+## Gemini in Chrome (Glic)
+
+The "Спросить Gemini" side panel is a separate backend: `chrome://glic` is a
+Mojo host page whose webview loads `https://gemini.google.com/app`. Its model
+picker (3.5 Flash-Lite, 4 Hydrogen, 4 Neon, 4 Carbon) and reasoning switch live
+in the Gemini web app. Anonymous sessions only enable Auto; Neon requires AI
+Pro and Carbon requires Ultra. See [docs/gemini-glic.md](docs/gemini-glic.md).
+A `gagent gemini` wrapper is planned; it will drive the logged-in web app via
+CDP and reuse the local tool loop.
 
 ## Project layout
 

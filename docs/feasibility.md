@@ -2,8 +2,8 @@
 
 Date: 2026-12-10  
 Target URL: `https://www.google.com/search?q=&sourceid=chrome&ie=UTF-8&amc=1&udm=50&aep=48&cud=0&source=chrome.crn.obic`  
-Test environment: Windows, Chrome 158.0.8127.108, Node 24, region reported by
-Google as `ru-NL`, egress IP `51.158.202.250`.
+Test environment: Windows, Chrome 158.0.8127.108, Node 24, egress through a
+VPN/proxy; Google reported language/region `ru-NL`.
 
 ## Verdict
 
@@ -30,8 +30,9 @@ Google's consumer UI.
   "Режим ИИ", input "Задайте вопрос", buttons "Новый чат", "Добавьте файлы,
   инструменты и выберите модель".
 - A typed prompt produced an answer. The network call was
-  `GET /async/folif?...` (HTTP 200, 121,187 bytes) and the answer appeared in
-  the DOM inside `[data-subtree*="aimfl"]`.
+  `GET /async/folif?...` (HTTP 200, 121,187 bytes). In the DOM the full answer
+  is in `[data-subtree="aimc"]`; `[data-subtree="aimfl"]` was only the
+  highlighted phrase `Фотосинтез — это`.
 - Screenshots: `ideas/evidence/google-ai-mode-home.png`,
   `ideas/evidence/google-ai-mode-answer.png`,
   `ideas/evidence/google-ai-mode-tools.png`.
@@ -125,8 +126,13 @@ Token sources in the page HTML:
 - `data-xsrf-folwr-token` (for `folwr`)
 - `data-xsrf-folif-token` (for `folif`)
 
-The answer is in `[data-subtree*="aimfl"]`; the `folwr` fragment also contains
-citations and UI chrome, so extraction should select the `aimfl` subtree.
+Long answers: `[data-subtree="aimc"]` is the full-answer container;
+`[data-subtree="aimfl"]` is only the highlighted first phrase. In the static
+`folwr` fragment `aimc` can be a streamed shell with CSS/placeholders, so the
+extractor also uses a text fallback anchored on the `aimfl` text/heading and
+cuts at source/suggestion boundaries. Verified on a saved 123,902-byte
+`folwr` capture: 407 characters of real answer returned, including
+`процесс, при котором` and `кислород`.
 
 ## Risks
 
