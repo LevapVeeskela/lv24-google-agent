@@ -8,6 +8,7 @@ import {
   MODEL_DISPLAY,
   REASONING_LEVELS,
   REASONING_SECTION_MARKERS,
+  SEND_BUTTON_SELECTORS,
   STABLE_ANSWER_MS,
   GeminiDomError,
   GeminiError,
@@ -16,20 +17,26 @@ import {
   GeminiModelUnavailableError,
   GeminiReasoningUnavailableError,
   GeminiTimeoutError,
+  activateGeminiTarget,
   answerSnapshotExpression,
   askGemini,
   buildGeminiUrl,
   cleanAnswerText,
+  composerReadinessExpression,
   composerSnapshotExpression,
   configureGlicTarget,
+  dispatchTrustedClick,
   extractAnswerFromHtml,
   extractReasoning,
   extractReasoningLevels,
   extractReasoningState,
   findReasoningLabel,
+  geminiActivationExpression,
   geminiPageStateExpression,
   isAnswerComplete,
+  isComposerReady,
   isGlicUnavailableText,
+  keyEventPayload,
   listGeminiMenu,
   listModels,
   listReasoning,
@@ -43,9 +50,13 @@ import {
   openGemini,
   parseReasoningOptionText,
   pickReasoningOption,
+  pickSendButton,
   redactGeminiUrl,
   selectModel,
+  sendButtonCandidatesExpression,
   setReasoning,
+  submitDiagnosticsExpression,
+  submitViaSendControl,
   updateAnswerStability,
   userQuerySnapshotExpression
 } from '../src/gemini.mjs';
@@ -824,6 +835,10 @@ test('page-side expressions are valid JavaScript', () => {
     page: geminiPageStateExpression(),
     menu: menuSnapshotExpression(),
     composer: composerSnapshotExpression(),
+    readiness: composerReadinessExpression(),
+    send: sendButtonCandidatesExpression(),
+    submit: submitDiagnosticsExpression(),
+    activation: geminiActivationExpression(),
     queries: userQuerySnapshotExpression(),
     answer: answerSnapshotExpression(),
     answerHtml: answerSnapshotExpression({ includeHtml: true })
@@ -835,9 +850,222 @@ test('page-side expressions are valid JavaScript', () => {
   assert.ok(expressions.page.includes('consent.google.com'));
   assert.ok(expressions.menu.includes('gem-menu-item'));
   assert.ok(expressions.menu.includes('bard-mode-menu-button'));
+  assert.ok(expressions.readiness.includes('hasFocus'));
+  assert.ok(expressions.readiness.includes('contenteditable'));
+  assert.ok(expressions.send.includes('send-button'));
+  assert.ok(expressions.send.includes('getBoundingClientRect'));
+  assert.ok(expressions.submit.includes('dialogCount'));
+  assert.equal(expressions.submit.includes('innerText'), false);
+  assert.equal(expressions.submit.includes('textContent'), false);
+  assert.ok(expressions.activation.includes('visibilityState'));
   assert.ok(expressions.answer.includes('model-response'));
   assert.equal(expressions.answer.includes('outerHTML'), false);
   assert.equal(expressions.answerHtml.includes('outerHTML'), true);
+});
+
+test('isComposerReady requires visible+focused page and composer', () => {
+  const ready = {
+    found: true,
+    editable: true,
+    visible: true,
+    focused: true,
+    hasFocus: true,
+    visibility: 'visible'
+  };
+  assert.equal(isComposerReady(ready), true);
+  for (const key of ['found', 'editable', 'visible', 'focused', 'hasFocus']) {
+    assert.equal(isComposerReady({ ...ready, [key]: false }), false, key);
+  }
+  assert.equal(isComposerReady({ ...ready, visibility: 'hidden' }), false);
+  assert.equal(isComposerReady({}), false);
+});
+
+test('send selector prefers exact controls and picks visible geometry', () => {
+  assert.equal(SEND_BUTTON_SELECTORS[0], 'button[data-test-id="send-button"]');
+  assert.ok(SEND_BUTTON_SELECTORS.includes('button[aria-label="Отправить сообщение"]'));
+  assert.ok(SEND_BUTTON_SELECTORS.includes('button[aria-label="Send message"]'));
+  assert.ok(SEND_BUTTON_SELECTORS.at(-1).includes('data-test-id*="send"'));
+
+  const candidates = [
+    { visible: false, disabled: false, width: 24, height: 24 },
+    { visible: true, disabled: true, width: 24, height: 24 },
+    { visible: true, disabled: false, width: 0, height: 24 },
+    {
+      visible: true,
+      disabled: false,
+      width: 24,
+      height: 24,
+      x: 100,
+      y: 200,
+      selector: 'button[data-test-id="send-button"]'
+    }
+  ];
+  assert.equal(pickSendButton(candidates).x, 100);
+  assert.equal(pickSendButton([]), null);
+});
+
+test('Enter key payload includes carriage-return text', () => {
+  const down = keyEventPayload('Enter', { type: 'keyDown' });
+  assert.equal(down.key, 'Enter');
+  assert.equal(down.text, '\r');
+  assert.equal(down.unmodifiedText, '\r');
+  const up = keyEventPayload('Enter', { type: 'keyUp' });
+  assert.equal(up.text, undefined);
+  assert.equal(up.unmodifiedText, undefined);
+  assert.equal(keyEventPayload('Escape').key, 'Escape');
+});
+
+test('dispatchTrustedClick sends mouseMoved/Pressed/Released at coordinates', async () => {
+  const calls = [];
+  const cdp = {
+    call: async (method, params = {}) => {
+      calls.push({ method, params });
+      return {};
+    }
+  };
+  const ok = await dispatchTrustedClick(cdp, { x: 10.5, y: 20.5 });
+  assert.equal(ok, true);
+  assert.deepEqual(
+    calls.map((call) => call.method),
+    ['Input.dispatchMouseEvent', 'Input.dispatchMouseEvent', 'Input.dispatchMouseEvent']
+  );
+  assert.equal(calls[1].params.type, 'mousePressed');
+  assert.equal(calls[2].params.type, 'mouseReleased');
+  assert.equal(calls[0].params.x, 10.5);
+  assert.equal(calls[0].params.y, 20.5);
+  assert.equal(await dispatchTrustedClick(cdp, {}), false);
+});
+
+test('submitViaSendControl uses a trusted mouse click on the send button', async () => {
+  const calls = [];
+  const cdp = {
+    call: async (method, params = {}) => {
+      calls.push({ method, params });
+      if (
+        method === 'Runtime.evaluate' &&
+        params.expression.includes('/* glic-send-candidates */')
+      ) {
+        return {
+          result: {
+            value: [
+              {
+                selector: 'button[data-test-id="send-button"]',
+                visible: true,
+                disabled: false,
+                x: 300,
+                y: 400,
+                width: 24,
+                height: 24
+              }
+            ]
+          }
+        };
+      }
+      if (method === 'Runtime.evaluate' && params.expression.includes('/* glic-click-send */')) {
+        return { result: { value: { clicked: true, selector: 'button[data-test-id="send-button"]' } } };
+      }
+      return {};
+    }
+  };
+  const result = await submitViaSendControl(cdp);
+  assert.equal(result.clicked, true);
+  assert.equal(result.method, 'mouse');
+  assert.equal(result.selector, 'button[data-test-id="send-button"]');
+  assert.deepEqual(result.rect, { x: 300, y: 400, width: 24, height: 24 });
+  assert.equal(calls.filter((call) => call.method === 'Input.dispatchMouseEvent').length, 3);
+});
+
+test('activateGeminiTarget uses browser Target.activateTarget and verifies focus', async () => {
+  const pageCalls = [];
+  const browserCalls = [];
+  const page = {
+    geminiTargetId: 'target-1',
+    geminiBrowserWs: 'ws://browser',
+    call: async (method, params = {}) => {
+      pageCalls.push({ method, params });
+      if (method === 'Runtime.evaluate' && params.expression.includes('/* glic-activation */')) {
+        return {
+          result: {
+            value: { visibility: 'visible', hasFocus: true, activeTag: 'BUTTON', activeLabel: '' }
+          }
+        };
+      }
+      return {};
+    }
+  };
+  const browser = {
+    ready: async () => {},
+    call: async (method, params = {}) => {
+      browserCalls.push({ method, params });
+      return {};
+    },
+    close: () => {}
+  };
+  const result = await activateGeminiTarget(page, { browserFactory: () => browser });
+  assert.equal(result.visibility, 'visible');
+  assert.deepEqual(pageCalls[0], { method: 'Page.bringToFront', params: {} });
+  assert.deepEqual(browserCalls[0], {
+    method: 'Target.activateTarget',
+    params: { targetId: 'target-1' }
+  });
+});
+
+test('activateGeminiTarget retries once and fails with background-tab', async () => {
+  let checks = 0;
+  const retryPage = {
+    geminiTargetId: 'target-1',
+    geminiBrowserWs: 'ws://browser',
+    call: async (method, params = {}) => {
+      if (method === 'Runtime.evaluate' && params.expression.includes('/* glic-activation */')) {
+        checks += 1;
+        return {
+          result: {
+            value: {
+              visibility: checks === 1 ? 'hidden' : 'visible',
+              hasFocus: checks > 1,
+              activeTag: 'BODY',
+              activeLabel: ''
+            }
+          }
+        };
+      }
+      return {};
+    }
+  };
+  const browser = {
+    ready: async () => {},
+    call: async () => {},
+    close: () => {}
+  };
+  const result = await activateGeminiTarget(retryPage, {
+    browserFactory: () => browser,
+    retries: 1
+  });
+  assert.equal(checks, 2);
+  assert.equal(result.visibility, 'visible');
+
+  const hiddenPage = {
+    geminiTargetId: 'target-1',
+    geminiBrowserWs: 'ws://browser',
+    call: async (method, params = {}) => {
+      if (method === 'Runtime.evaluate' && params.expression.includes('/* glic-activation */')) {
+        return {
+          result: {
+            value: { visibility: 'hidden', hasFocus: false, activeTag: 'BODY', activeLabel: '' }
+          }
+        };
+      }
+      return {};
+    }
+  };
+  await assert.rejects(
+    activateGeminiTarget(hiddenPage, { browserFactory: () => browser, retries: 1 }),
+    (error) =>
+      error instanceof GeminiDomError &&
+      error.code === 'background-tab' &&
+      error.details.visibilityState === 'hidden' &&
+      error.details.hasFocus === false
+  );
 });
 
 test('extractAnswerFromHtml renders Markdown and drops UI/footer noise', () => {

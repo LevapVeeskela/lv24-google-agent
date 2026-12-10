@@ -36,6 +36,18 @@ const MODEL_BUTTON_SELECTOR = '[data-test-id="bard-mode-menu-button"]';
 const TEXTBOX_SELECTOR =
   'div[role="textbox"][aria-label*="Gemini"], div[role="textbox"][contenteditable="true"], .ql-editor[contenteditable="true"]';
 
+/** Exact send controls first; broad matches only as a last resort. */
+export const SEND_BUTTON_SELECTORS = Object.freeze([
+  'button[data-test-id="send-button"]',
+  'button[aria-label="Отправить сообщение"]',
+  'button[aria-label="Send message"]',
+  'button[aria-label="Отправить"]',
+  'button[aria-label="Send"]',
+  '[data-test-id="send-button"]',
+  'button.send-button',
+  'button[data-test-id*="send"]'
+]);
+
 const REUSE_TIMEOUT_MS = 1200;
 const STARTUP_TIMEOUT_MS = 20000;
 const CONNECT_TIMEOUT_MS = 5000;
@@ -869,6 +881,151 @@ export function composerSnapshotExpression() {
   })()`;
 }
 
+/** Readiness snapshot: focused, editable, visible composer on a focused page. */
+export function composerReadinessExpression() {
+  return `(() => {
+    ${PAGE_HELPERS}
+    const el = document.querySelector(${JSON.stringify(TEXTBOX_SELECTOR)});
+    const active = document.activeElement;
+    if (!el) {
+      return {
+        found: false,
+        editable: false,
+        visible: false,
+        focused: false,
+        hasFocus: document.hasFocus(),
+        activeTag: active ? active.tagName : '',
+        activeLabel: active ? (active.getAttribute('aria-label') || '') : '',
+        visibility: document.visibilityState
+      };
+    }
+    const rect = el.getBoundingClientRect();
+    return {
+      found: true,
+      editable: el.getAttribute('contenteditable') === 'true' || el.getAttribute('role') === 'textbox',
+      visible: Boolean(rect && rect.width > 0 && rect.height > 0),
+      focused: Boolean(active && (active === el || el.contains(active))),
+      hasFocus: document.hasFocus(),
+      activeTag: active ? active.tagName : '',
+      activeLabel: active ? (active.getAttribute('aria-label') || '') : '',
+      visibility: document.visibilityState
+    };
+  })()`;
+}
+
+/** Send-button candidates with geometry for a trusted CDP mouse click. */
+export function sendButtonCandidatesExpression() {
+  return `(() => {
+    /* glic-send-candidates */
+    ${PAGE_HELPERS}
+    const selectors = ${JSON.stringify(SEND_BUTTON_SELECTORS)};
+    const seen = new Set();
+    const out = [];
+    for (const selector of selectors) {
+      for (const el of document.querySelectorAll(selector)) {
+        if (!el || seen.has(el)) continue;
+        seen.add(el);
+        const rect = el.getBoundingClientRect();
+        out.push({
+          selector,
+          tag: el.tagName,
+          ariaLabel: el.getAttribute('aria-label') || '',
+          testId: el.getAttribute('data-test-id') || '',
+          disabled: el.disabled === true || el.getAttribute('aria-disabled') === 'true',
+          visible: Boolean(rect && rect.width > 0 && rect.height > 0),
+          x: rect ? rect.x : 0,
+          y: rect ? rect.y : 0,
+          width: rect ? rect.width : 0,
+          height: rect ? rect.height : 0
+        });
+      }
+    }
+    return out;
+  })()`;
+}
+
+/** Focus/dialog/overlay diagnostics with labels only, never prompt text. */
+export function submitDiagnosticsExpression() {
+  return `(() => {
+    ${PAGE_HELPERS}
+    const composer = document.querySelector(${JSON.stringify(TEXTBOX_SELECTOR)});
+    const dialogNodes = Array.from(
+      document.querySelectorAll('[role="dialog"], [role="alertdialog"], cr-dialog')
+    );
+    const dialogs = dialogNodes.slice(0, 10).map((el) => ({
+      tag: el.tagName,
+      role: el.getAttribute('role') || '',
+      ariaLabel: el.getAttribute('aria-label') || ''
+    }));
+    let overlay = null;
+    if (composer) {
+      const rect = composer.getBoundingClientRect();
+      const el = document.elementFromPoint(
+        rect.x + Math.min(20, Math.max(1, rect.width / 2)),
+        rect.y + Math.min(10, Math.max(1, rect.height / 2))
+      );
+      if (el) {
+        overlay = {
+          tag: el.tagName,
+          role: el.getAttribute('role') || '',
+          ariaLabel: el.getAttribute('aria-label') || ''
+        };
+      }
+    }
+    return {
+      hasFocus: document.hasFocus(),
+      visibility: document.visibilityState,
+      activeTag: document.activeElement ? document.activeElement.tagName : '',
+      activeLabel: document.activeElement
+        ? document.activeElement.getAttribute('aria-label') || ''
+        : '',
+      dialogCount: dialogs.length,
+      dialogs,
+      overlay
+    };
+  })()`;
+}
+
+/** Activation snapshot: tab visible and page focused before typing. */
+export function geminiActivationExpression() {
+  return `(() => {
+    /* glic-activation */
+    return {
+      visibility: document.visibilityState,
+      hasFocus: document.hasFocus(),
+      activeTag: document.activeElement ? document.activeElement.tagName : '',
+      activeLabel: document.activeElement ? (document.activeElement.getAttribute('aria-label') || '') : ''
+    };
+  })()`;
+}
+
+/** A composer is usable only when it is editable, visible, focused and the page has focus. */
+export function isComposerReady(state = {}) {
+  return Boolean(
+    state.found === true &&
+      state.editable === true &&
+      state.visible === true &&
+      state.focused === true &&
+      state.hasFocus === true &&
+      state.visibility === 'visible'
+  );
+}
+
+/** Pick the first visible, enabled send button with real geometry. */
+export function pickSendButton(candidates = []) {
+  if (!Array.isArray(candidates)) return null;
+  return (
+    candidates.find(
+      (candidate) =>
+        candidate &&
+        candidate.visible !== false &&
+        candidate.disabled !== true &&
+        Number(candidate.width) > 0 &&
+        Number(candidate.height) > 0
+    ) ?? null
+  );
+}
+
 /** Snapshot of user-query containers, used to confirm the prompt was sent. */
 export function userQuerySnapshotExpression() {
   return `(() => {
@@ -1091,15 +1248,9 @@ function insertTextFallbackExpression(text) {
 
 function clickSendButtonExpression() {
   return `(() => {
+    /* glic-click-send */
     ${PAGE_HELPERS}
-    const selectors = [
-      'button[data-test-id="send-button"]',
-      'button[data-test-id*="send"]',
-      '[data-test-id="send-button"]',
-      'button[aria-label*="Отправить"]',
-      'button[aria-label*="Send"]',
-      'button.send-button'
-    ];
+    const selectors = ${JSON.stringify(SEND_BUTTON_SELECTORS)};
     for (const selector of selectors) {
       const el = Array.from(document.querySelectorAll(selector)).find(
         (node) =>
@@ -1699,18 +1850,54 @@ const KEY_CODES = {
   KeyA: { key: 'a', code: 'KeyA', vk: 65 }
 };
 
-async function pressKey(cdp, name, { modifiers = 0 } = {}) {
+export function keyEventPayload(name, { modifiers = 0, type = 'keyDown' } = {}) {
   const spec = KEY_CODES[name];
   if (!spec) throw new Error(`Unknown key: ${name}`);
   const payload = {
+    type,
     modifiers,
     key: spec.key,
     code: spec.code,
     windowsVirtualKeyCode: spec.vk,
     nativeVirtualKeyCode: spec.vk
   };
-  await cdp.call('Input.dispatchKeyEvent', { type: 'keyDown', ...payload });
-  await cdp.call('Input.dispatchKeyEvent', { type: 'keyUp', ...payload });
+  if (name === 'Enter' && type === 'keyDown') {
+    payload.text = '\r';
+    payload.unmodifiedText = '\r';
+  }
+  return payload;
+}
+
+async function pressKey(cdp, name, { modifiers = 0 } = {}) {
+  await cdp.call(
+    'Input.dispatchKeyEvent',
+    keyEventPayload(name, { modifiers, type: 'keyDown' })
+  );
+  await cdp.call(
+    'Input.dispatchKeyEvent',
+    keyEventPayload(name, { modifiers, type: 'keyUp' })
+  );
+}
+
+/** Trusted CDP mouse click at viewport coordinates; used for Angular send buttons. */
+export async function dispatchTrustedClick(cdp, { x, y } = {}) {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+  await cdp.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+  await cdp.call('Input.dispatchMouseEvent', {
+    type: 'mousePressed',
+    x,
+    y,
+    button: 'left',
+    clickCount: 1
+  });
+  await cdp.call('Input.dispatchMouseEvent', {
+    type: 'mouseReleased',
+    x,
+    y,
+    button: 'left',
+    clickCount: 1
+  });
+  return true;
 }
 
 async function readPageState(cdp) {
@@ -2112,21 +2299,54 @@ async function closeTargetByVersion(version, targetId) {
   }
 }
 
-async function listPageTargets(port) {
-  const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
-    signal: AbortSignal.timeout(2000)
-  });
-  if (!response.ok) throw new Error(`Could not list CDP targets: HTTP ${response.status}`);
-  const data = await response.json();
-  return Array.isArray(data) ? data.filter((target) => target.type === 'page') : [];
-}
+/**
+ * Bring the target's tab/window to the foreground and verify it is visible and
+ * focused. Page.bringToFront alone leaves a restored/occluded tab hidden; the
+ * browser-level Target.activateTarget is what makes document.visibilityState
+ * "visible". Throws a typed background-tab error after the retry budget.
+ */
+export async function activateGeminiTarget(cdp, options = {}) {
+  const targetId = options.targetId ?? cdp?.geminiTargetId ?? null;
+  const browserWebSocketUrl = options.browserWebSocketUrl ?? cdp?.geminiBrowserWs ?? null;
+  const retries = Number.isInteger(options.retries) ? options.retries : 1;
+  const browserFactory = options.browserFactory ?? ((url) => new CdpClient(url));
+  let last = null;
 
-async function findBlankTarget(port) {
-  const targets = await listPageTargets(port);
-  return (
-    targets.find((target) => target.url === 'about:blank') ??
-    targets.find((target) => target.url.startsWith('chrome://newtab')) ??
-    null
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    await cdp.call('Page.bringToFront').catch(() => {});
+
+    if (targetId && browserWebSocketUrl) {
+      let browser = null;
+      try {
+        browser = browserFactory(browserWebSocketUrl);
+        await withTimeout(browser.ready(), CONNECT_TIMEOUT_MS, 'Browser CDP connect timed out');
+        await withTimeout(
+          browser.call('Target.activateTarget', { targetId }),
+          EVALUATE_TIMEOUT_MS,
+          'Target.activateTarget timed out'
+        );
+      } catch {
+        // Best effort; the visibility/focus check below decides.
+      } finally {
+        if (browser) browser.close();
+      }
+    }
+
+    await delay(250);
+    last = await evaluate(cdp, geminiActivationExpression()).catch(() => null);
+    if (last?.visibility === 'visible' && last?.hasFocus === true) return last;
+    await delay(150);
+  }
+
+  throw new GeminiDomError(
+    'background-tab',
+    'The Gemini tab is still in the background: document.visibilityState is not "visible" or the page has no focus. Bring the Gemini Chrome window to the front or close a Chrome profile/sync dialog, then retry. The CLI never accepts Chrome sign-in or sync on your behalf.',
+    {
+      targetId: targetId ?? null,
+      visibilityState: last?.visibility ?? null,
+      hasFocus: last?.hasFocus ?? null,
+      activeTag: last?.activeTag ?? null
+    }
   );
 }
 
@@ -2247,28 +2467,20 @@ export async function openGemini({
       }
     }
 
-    if (browserStarted) {
-      const blank = await findBlankTarget(port).catch(() => null);
-      if (blank?.webSocketDebuggerUrl) {
-        target = blank;
-        pageCdp = new CdpClient(blank.webSocketDebuggerUrl);
-        await withTimeout(pageCdp.ready(), CONNECT_TIMEOUT_MS, 'Timed out connecting to the new tab');
-      }
-    }
-
-    if (!target) {
-      try {
-        // Open a blank target first so the Glic headers are applied before the
-        // Gemini document request. Navigating in createTarget would be too late.
-        target = await createTarget(port, 'about:blank');
-        createdTarget = true;
-      } catch (error) {
-        throw new GeminiDomError(
-          'cdp-unreachable',
-          `Could not open a blank Chrome tab over CDP: ${error.message}`,
-          { port }
-        );
-      }
+    // Always open a fresh target. The launched/copied profile can restore
+    // hidden about:blank or Gemini tabs; reusing one leaves it in the
+    // background and the editor never accepts input.
+    try {
+      // Open a blank target first so Glic headers (when enabled) are applied
+      // before the Gemini document request.
+      target = await createTarget(port, 'about:blank');
+      createdTarget = true;
+    } catch (error) {
+      throw new GeminiDomError(
+        'cdp-unreachable',
+        `Could not open a blank Chrome tab over CDP: ${error.message}`,
+        { port }
+      );
     }
     if (!target?.webSocketDebuggerUrl) {
       throw new GeminiDomError(
@@ -2278,10 +2490,10 @@ export async function openGemini({
       );
     }
 
-    if (!pageCdp) {
-      pageCdp = new CdpClient(target.webSocketDebuggerUrl);
-      await withTimeout(pageCdp.ready(), CONNECT_TIMEOUT_MS, 'Timed out connecting to the Gemini tab');
-    }
+    pageCdp = new CdpClient(target.webSocketDebuggerUrl);
+    await withTimeout(pageCdp.ready(), CONNECT_TIMEOUT_MS, 'Timed out connecting to the Gemini tab');
+    pageCdp.geminiTargetId = target.id ?? null;
+    pageCdp.geminiBrowserWs = version?.webSocketDebuggerUrl ?? null;
 
     // Glic mode is opt-in: only then set the side-panel viewport and X-Glic
     // headers. Normal mode uses the regular Gemini web app and chat channel.
@@ -2292,7 +2504,12 @@ export async function openGemini({
     await delay(200);
     await withTimeout(pageCdp.call('Runtime.enable'), EVALUATE_TIMEOUT_MS, 'Runtime.enable timed out');
 
+    // Page.bringToFront alone is not enough for a launched/occluded window;
+    // browser-level Target.activateTarget makes visibilityState "visible".
+    await activateGeminiTarget(pageCdp, { retries: 1 });
+
     const state = await waitForChatPage(pageCdp, PAGE_TIMEOUT_MS);
+    await activateGeminiTarget(pageCdp, { retries: 1 });
     let status = 'ready';
     const warnings = [];
     if (state?.loginRequired && !state?.hasChat) {
@@ -2741,15 +2958,101 @@ function composerHasPrompt(composerText, prompt) {
   return Boolean(needle) && haystack.includes(needle);
 }
 
-async function typePrompt(cdp, prompt) {
-  const focus = await evaluate(cdp, focusComposerExpression());
-  if (!focus?.found) {
-    throw new GeminiDomError(
-      'composer-missing',
-      'The Gemini composer (div[role="textbox"]) was not found. The page may not be ready or the UI may have changed.',
-      {}
-    );
+/**
+ * Bring the tab forward, focus the composer and wait until it is editable,
+ * visible, focused and the page reports focus. A launched Chrome window can be
+ * occluded; without this the editor accepts DOM text but Enter/Send do nothing.
+ */
+async function waitForComposerReady(cdp, timeoutMs = 6000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let escaped = false;
+
+  // Throws background-tab if the window/tab cannot be made visible+focused.
+  await activateGeminiTarget(cdp, { retries: 1 });
+
+  while (Date.now() < deadline) {
+    await evaluate(cdp, focusComposerExpression()).catch(() => null);
+    last = await evaluate(cdp, composerReadinessExpression()).catch(() => null);
+    if (last && isComposerReady(last)) return last;
+
+    if (!escaped && last && last.hasFocus === false) {
+      // Escape only dismisses non-account overlays; never accept sign-in/sync.
+      escaped = true;
+      await pressKey(cdp, 'Escape').catch(() => {});
+      await activateGeminiTarget(cdp, { retries: 0 }).catch(() => null);
+    }
+    await delay(200);
   }
+
+  throw new GeminiDomError(
+    'composer-not-ready',
+    'The Gemini composer did not become focused/ready. A Chrome profile/sync dialog or another window may be blocking the tab. Resolve it manually; the CLI never accepts Chrome sign-in or sync on your behalf.',
+    {
+      stage: 'composer',
+      found: last?.found ?? false,
+      editable: last?.editable ?? false,
+      visible: last?.visible ?? false,
+      focused: last?.focused ?? false,
+      hasFocus: last?.hasFocus ?? false,
+      activeTag: last?.activeTag ?? '',
+      visibility: last?.visibility ?? ''
+    }
+  );
+}
+
+async function waitForSendControl(cdp, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = [];
+  while (Date.now() < deadline) {
+    last = await evaluate(cdp, sendButtonCandidatesExpression()).catch(() => []);
+    const button = pickSendButton(last);
+    if (button) return { button, candidates: last };
+    await delay(150);
+  }
+  return { button: null, candidates: last };
+}
+
+/**
+ * Submit with a trusted CDP mouse click at the send button. Falls back to the
+ * synthetic DOM click only when no button geometry exists.
+ */
+export async function submitViaSendControl(cdp) {
+  const { button, candidates } = await waitForSendControl(cdp, 2000);
+  if (button) {
+    const rect = {
+      x: button.x,
+      y: button.y,
+      width: button.width,
+      height: button.height
+    };
+    const clicked = await dispatchTrustedClick(cdp, {
+      x: button.x + button.width / 2,
+      y: button.y + button.height / 2
+    }).catch(() => false);
+    if (clicked) {
+      return {
+        clicked: true,
+        method: 'mouse',
+        selector: button.selector ?? null,
+        rect,
+        candidates: candidates.length
+      };
+    }
+  }
+
+  const dom = await evaluate(cdp, clickSendButtonExpression()).catch(() => null);
+  return {
+    clicked: Boolean(dom?.clicked),
+    method: dom?.clicked ? 'dom' : null,
+    selector: dom?.selector ?? null,
+    rect: null,
+    candidates: candidates.length
+  };
+}
+
+async function typePrompt(cdp, prompt) {
+  await waitForComposerReady(cdp);
 
   await pressKey(cdp, 'KeyA', { modifiers: 2 });
   await pressKey(cdp, 'Backspace');
@@ -2773,6 +3076,9 @@ async function typePrompt(cdp, prompt) {
       { typedLength: prompt.length, composerLength: collapseText(composer?.text).length }
     );
   }
+
+  // Let the editor model register the text and expose a send control.
+  await waitForSendControl(cdp, 2500);
 }
 
 async function submitPrompt(cdp, { baselineUserQueries }) {
@@ -2793,9 +3099,9 @@ async function submitPrompt(cdp, { baselineUserQueries }) {
     await delay(200);
   }
 
-  // Enter did not submit (newline, focus, or a non-Enter build): click Send.
-  const send = await evaluate(cdp, clickSendButtonExpression());
-  if (send?.clicked) {
+  // Enter did not submit (newline, focus, or a non-Enter build): trusted click.
+  const send = await submitViaSendControl(cdp);
+  if (send.clicked) {
     await delay(300);
     if (await composerCleared(cdp)) return { sent: true, via: 'send-button' };
     deadline = Date.now() + SUBMIT_TIMEOUT_MS;
@@ -2812,10 +3118,26 @@ async function submitPrompt(cdp, { baselineUserQueries }) {
 
   const state = await readPageState(cdp).catch(() => null);
   if (state?.loginRequired) throw loginRequiredError({ stage: 'submit', url: state.url });
+  const composer = await readComposer(cdp).catch(() => null);
+  const diagnostics = await evaluate(cdp, submitDiagnosticsExpression()).catch(() => null);
   throw new GeminiDomError(
     'submit',
-    'The prompt stayed in the composer: Gemini did not create a user query after Enter or a Send click. The page may require sign-in or the composer UI may have changed.',
-    { queries: last?.count ?? 0, sendClicked: Boolean(send?.clicked) }
+    'The prompt stayed in the composer: Gemini did not create a user query after Enter or a trusted Send click. Check the tab focus/visibility and any Chrome profile/sync dialog; diagnostics are included without the prompt text.',
+    {
+      targetId: cdp.geminiTargetId ?? null,
+      queries: last === null ? null : Number(last.count ?? 0),
+      sendClicked: Boolean(send?.clicked),
+      sendMethod: send?.method ?? null,
+      sendSelector: send?.selector ?? null,
+      sendRect: send?.rect ?? null,
+      sendCandidates: send?.candidates ?? 0,
+      composerLength: collapseText(composer?.text).length,
+      visibilityState: diagnostics?.visibility ?? null,
+      hasFocus: diagnostics?.hasFocus ?? null,
+      activeTag: diagnostics?.activeTag ?? null,
+      dialogCount: diagnostics?.dialogCount ?? null,
+      diagnostics
+    }
   );
 }
 
