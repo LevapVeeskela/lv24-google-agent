@@ -930,6 +930,19 @@ test('POST with a locked or unknown model returns 400 before touching the browse
   }
 });
 
+test('model resolver respects lv24-* selection and keeps chat continuation on prefix extension', () => {
+  const sel = resolveModelSelection({ requested: 'lv24-neon', thinkingLevel: 'LOW', envModel: 'lv24-hydrogen' });
+  assert.deepEqual(sel, { alias: 'neon', source: 'request' });
+  const prev = [{ role: 'user', kind: 'text', text: 'read foo.txt' }];
+  const next = [
+    { role: 'user', kind: 'text', text: 'read foo.txt' },
+    { role: 'model', kind: 'call', name: 'read_file', id: 'c1', payload: '{"path":"foo.txt"}' },
+    { role: 'user', kind: 'result', name: 'read_file', id: 'c1', payload: '{"content":"ok"}' }
+  ];
+  assert.equal(isPrefixExtension(prev, next), true);
+  assert.match(buildDeltaPrompt(next.slice(1)), /read_file/);
+});
+
 test('classifier calls are answered locally before model resolution', async () => {
   const server = createGatewayServer();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));

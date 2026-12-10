@@ -1222,3 +1222,88 @@ test('askGemini validates the prompt and timeout first', async () => {
   await assert.rejects(askGemini('   '), /Prompt is empty/);
   await assert.rejects(askGemini('вопрос', { cdp: { call() {} }, timeoutMs: 0 }), /Invalid timeoutMs/);
 });
+
+function pageStateFixture({ hostname = 'gemini.google.com', body = '', dialogs = [], hasChat = true } = {}) {
+  const doc = {
+    title: 'Gemini',
+    readyState: 'complete',
+    body: { innerText: body },
+    querySelector: (sel) => {
+      if (!hasChat) return null;
+      if (sel === '[data-test-id="bard-mode-menu-button"]') return { tagName: 'BUTTON' };
+      if (sel.includes('textbox') || sel.includes('ql-editor')) return { tagName: 'DIV' };
+      return null;
+    },
+    querySelectorAll: () => dialogs
+  };
+  const run = new Function('document', 'location', `return (${geminiPageStateExpression()})`);
+  return run(doc, { href: `https://${hostname}/app/abc`, hostname });
+}
+
+function visibleDialog(text) {
+  return { innerText: text, getClientRects: () => [{}] };
+}
+
+function answerSnapshotFixture({ hostname = 'gemini.google.com', answer = '', dialogs = [] } = {}) {
+  const nodes = answer ? [{ innerText: answer, getClientRects: () => [{}], contains: () => false }] : [];
+  const doc = {
+    title: 'Gemini',
+    querySelectorAll: (sel) => {
+      if (sel.includes('role="dialog"')) return dialogs;
+      if (sel === 'model-response') return nodes;
+      return [];
+    }
+  };
+  const run = new Function('document', 'location', `return (${answerSnapshotExpression()})`);
+  return run(doc, { href: `https://${hostname}/app/abc`, hostname });
+}
+
+test('page state ignores login and consent markers that appear inside chat text', () => {
+  const state = pageStateFixture({
+    body: 'Прочитай файл: sign in to continue, войдите, чтобы продолжить, прежде чем перейти',
+    hasChat: true
+  });
+  assert.equal(state.hasChat, true);
+  assert.equal(state.loginRequired, false);
+  assert.equal(state.consentRequired, false);
+});
+
+test('page state reports login and consent walls from hosts and visible dialogs', () => {
+  assert.equal(pageStateFixture({ hostname: 'accounts.google.com', hasChat: false }).loginRequired, true);
+  assert.equal(pageStateFixture({ hostname: 'consent.google.com', hasChat: false }).consentRequired, true);
+  const login = pageStateFixture({ dialogs: [visibleDialog('Sign in to continue')], hasChat: false });
+  assert.equal(login.loginRequired, true);
+  const consent = pageStateFixture({ dialogs: [visibleDialog('Принять все')], hasChat: false });
+  assert.equal(consent.consentRequired, true);
+});
+
+test('page state of a normal chat page is unchanged', () => {
+  const ready = pageStateFixture({ body: 'Чем помочь?', hasChat: true });
+  assert.equal(ready.hasModelButton, true);
+  assert.equal(ready.hasTextbox, true);
+  assert.equal(ready.hasChat, true);
+  assert.equal(ready.loginRequired, false);
+  assert.equal(ready.consentRequired, false);
+  const blank = pageStateFixture({ hasChat: false });
+  assert.equal(blank.hasChat, false);
+  assert.equal(blank.loginRequired, false);
+  assert.equal(blank.consentRequired, false);
+});
+
+test('answer snapshot ignores login markers that appear inside the answer text', () => {
+  const snapshot = answerSnapshotFixture({
+    answer: 'Вот файл: sign in to continue, войдите, чтобы продолжить, прежде чем перейти'
+  });
+  assert.equal(snapshot.count, 1);
+  assert.equal(snapshot.loginRequired, false);
+  assert.match(snapshot.text, /sign in to continue/);
+});
+
+test('answer snapshot reports login walls from the host and visible dialogs only', () => {
+  assert.equal(answerSnapshotFixture({ hostname: 'accounts.google.com' }).loginRequired, true);
+  assert.equal(
+    answerSnapshotFixture({ answer: 'готово', dialogs: [visibleDialog('Sign in to continue')] }).loginRequired,
+    true
+  );
+  assert.equal(answerSnapshotFixture({ answer: 'готово' }).loginRequired, false);
+});

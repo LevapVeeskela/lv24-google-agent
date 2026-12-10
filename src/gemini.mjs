@@ -766,8 +766,6 @@ export function pickReasoningOption(snapshot, value) {
 export function geminiPageStateExpression() {
   return `(() => {
     ${PAGE_HELPERS}
-    const bodyText = document.body ? document.body.innerText || '' : '';
-    const lower = bodyText.toLowerCase();
     const dialogs = Array.from(document.querySelectorAll('[role="dialog"], mat-dialog-container')).filter(isVisible);
     const dialogText = dialogs.map((el) => (el.innerText || '').toLowerCase()).join(' | ');
     const loginDialog = dialogs.some((el) => /(?:войти|sign in|choose an account)/i.test(el.innerText || ''));
@@ -776,6 +774,10 @@ export function geminiPageStateExpression() {
     const consentMarkers = ${JSON.stringify(CONSENT_TEXT_MARKERS)};
     const button = document.querySelector(${JSON.stringify(MODEL_BUTTON_SELECTOR)});
     const textbox = document.querySelector(${JSON.stringify(TEXTBOX_SELECTOR)});
+    const hasChat = Boolean(button && textbox);
+    // Chat text can echo the prompt itself (e.g. the agent reads this file), so
+    // narrow body markers are only trustworthy while no chat is rendered.
+    const lower = hasChat ? '' : (document.body ? document.body.innerText || '' : '').toLowerCase();
     return {
       url: location.href,
       host: location.hostname,
@@ -783,15 +785,15 @@ export function geminiPageStateExpression() {
       readyState: document.readyState || '',
       hasModelButton: Boolean(button),
       hasTextbox: Boolean(textbox),
-      hasChat: Boolean(button && textbox),
+      hasChat,
       loginRequired:
         location.hostname === 'accounts.google.com' ||
         loginDialog ||
-        loginMarkers.some((marker) => lower.includes(marker) || dialogText.includes(marker)),
+        loginMarkers.some((marker) => dialogText.includes(marker) || lower.includes(marker)),
       consentRequired:
         location.hostname === 'consent.google.com' ||
         consentDialog ||
-        consentMarkers.some((marker) => lower.includes(marker))
+        consentMarkers.some((marker) => dialogText.includes(marker) || lower.includes(marker))
     };
   })()`;
 }
@@ -1068,10 +1070,9 @@ export function answerSnapshotExpression({ includeHtml = false } = {}) {
       document.querySelectorAll('button[aria-label*="Остановить"], button[aria-label*="Stop"], [data-test-id*="stop"]')
     ).filter(isVisible);
     const dialogs = Array.from(document.querySelectorAll('[role="dialog"], mat-dialog-container')).filter(isVisible);
+    const dialogText = dialogs.map((el) => (el.innerText || '').toLowerCase()).join(' | ');
     const loginDialog = dialogs.some((el) => /(?:войти|sign in|choose an account)/i.test(el.innerText || ''));
     const loginMarkers = ${JSON.stringify(LOGIN_TEXT_MARKERS)};
-    const bodyText = document.body ? document.body.innerText || '' : '';
-    const lower = bodyText.toLowerCase();
     return {
       url: location.href,
       title: document.title || '',
@@ -1082,7 +1083,7 @@ export function answerSnapshotExpression({ includeHtml = false } = {}) {
       loginRequired:
         location.hostname === 'accounts.google.com' ||
         loginDialog ||
-        loginMarkers.some((marker) => lower.includes(marker))
+        loginMarkers.some((marker) => dialogText.includes(marker))
     };
   })()`;
 }
