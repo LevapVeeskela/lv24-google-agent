@@ -31,7 +31,12 @@ npm test
 node src/cli.mjs doctor
 node src/cli.mjs ask --json "Скажи одно слово: привет"
 node src/cli.mjs ask --browser --json "Объясни в двух предложениях, что такое фотосинтез."
+node src/cli.mjs gemini models --json
 ```
+
+For `gemini`, run `node src/cli.mjs gemini auth` once, sign in in the opened
+dedicated window, then `gemini models/ask/code`. Never sign in to the AI Mode
+auth profile.
 
 `ask`/`chat`/`agent` require a valid `.gagent/cookies.json` from
 `node src/cli.mjs auth`; `ask --browser` uses its own Chrome profile.

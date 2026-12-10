@@ -9,6 +9,19 @@ import { runAgent } from './agent.mjs';
 import { runChat, CHAT_AUTH_HINT } from './chat.mjs';
 import { askBrowser, BrowserError } from './browser.mjs';
 import { openSession, followUp, SessionExpiredError } from './session.mjs';
+import {
+  DEFAULT_GEMINI_PORT,
+  GeminiDomError,
+  GeminiError,
+  GeminiLoginRequiredError,
+  GeminiModelUnavailableError,
+  GeminiReasoningUnavailableError,
+  GeminiTimeoutError,
+  askGemini,
+  listModels,
+  normalizeModel,
+  openGemini
+} from './gemini.mjs';
 
 const DEFAULT_COOKIE_FILE = path.resolve('.gagent', 'cookies.json');
 const NODE_REQUIRED_MAJOR = 22;
@@ -46,6 +59,10 @@ Usage:
   node src/cli.mjs ask "вопрос" [--json] [--cookies FILE] [--lang ru] [--timeout MS] [--browser] [--port 9444]
   node src/cli.mjs chat [--json] [--cookies FILE] [--lang ru] [--timeout MS]
   node src/cli.mjs agent "задача" [--yes] [--json] [--max-steps 6] [--cookies FILE] [--timeout MS]
+  node src/cli.mjs gemini auth [--port 9666]
+  node src/cli.mjs gemini models [--json] [--port 9666]
+  node src/cli.mjs gemini ask "вопрос" [--model auto|flash|hydrogen|neon|carbon] [--reasoning] [--json] [--timeout MS] [--port 9666]
+  node src/cli.mjs gemini code "задача" [--yes] [--model neon] [--reasoning] [--json] [--max-steps 6] [--timeout MS] [--port 9666]
   node src/cli.mjs doctor [--json] [--live] [--cookies FILE] [--lang ru] [--timeout MS]
   node src/cli.mjs --version
 
@@ -54,6 +71,7 @@ Commands:
   ask     Ask AI Mode through the browserless HTTP flow and print the answer.
   chat    Interactive REPL; stateful AI Mode conversation with stateless fallback; no local tools.
   agent   Run a local tool-call loop: shell, read_file, write_file, list_dir, open_url.
+  gemini  Gemini web app over CDP: auth (manual sign-in), models, ask, code. No AI Mode cookies.
   doctor  Check Node, cookies, Chrome, pwsh and .gagent locally; --live makes one ask call.
 
 Chat commands:
@@ -63,6 +81,7 @@ Notes:
   - Cookies are stored in .gagent/cookies.json and are gitignored.
   - agent side-effect tools (shell, write_file) require --yes; --max-steps is clamped to ${MIN_MAX_STEPS}..${MAX_MAX_STEPS}.
   - doctor does not contact Google unless --live is passed.
+  - gemini uses a dedicated Chrome profile (.gagent/gemini-profile) and never reads or exports cookies.
   - auth --headless is experimental and usually blocked by Google (see README); the visible window is the supported path.
   - This is an unofficial client. Automated Google access can hit CAPTCHA/ToS limits.
 `;
@@ -77,7 +96,8 @@ const BOOLEAN_FLAGS = new Map([
   ['--version', 'version'],
   ['--help', 'help'],
   ['-h', 'help'],
-  ['--browser', 'browser']
+  ['--browser', 'browser'],
+  ['--reasoning', 'reasoning']
 ]);
 
 function missingValue(flag, example) {
@@ -130,6 +150,10 @@ function parseFlags(argv) {
     switch (token) {
       case '--cookies':
         flags.cookies = readValue(argv, i, '--cookies', '--cookies .gagent/cookies.json');
+        i += 1;
+        break;
+      case '--model':
+        flags.model = readValue(argv, i, '--model', '--model auto|flash|hydrogen|neon|carbon');
         i += 1;
         break;
       case '--lang':
@@ -206,6 +230,44 @@ export function parseCliArgs(argv = []) {
   return { command: first, ...parseFlags(args.slice(1)) };
 }
 
+const GEMINI_ACTIONS = new Set(['auth', 'models', 'ask', 'code']);
+const GEMINI_MODEL_CHOICES = ['auto', 'flash', 'hydrogen', 'neon', 'carbon'];
+
+export const GEMINI_AUTH_HINT =
+  'Run `node src/cli.mjs gemini auth`, sign in to Google in the opened Chrome window, then retry. The CLI never reads or exports cookies.';
+
+/** Split `gemini <action> [prompt...]` positional arguments. */
+export function parseGeminiInvocation(positional = []) {
+  const items = Array.isArray(positional) ? positional.map((value) => String(value)) : [];
+  const action = (items[0] ?? '').trim().toLowerCase();
+  if (!action) {
+    throw new UsageError(
+      'gemini action is required: auth, models, ask, code',
+      'Example: `node src/cli.mjs gemini models --json` or `node src/cli.mjs gemini ask "..."`.'
+    );
+  }
+  if (!GEMINI_ACTIONS.has(action)) {
+    throw new UsageError(
+      `Unknown gemini action: ${action}`,
+      'Use one of: auth, models, ask, code. Run `node src/cli.mjs --help` for usage.'
+    );
+  }
+  return { action, prompt: items.slice(1).join(' ').trim() };
+}
+
+/** Validate a CLI model value (alias/label/model name) before opening Chrome. */
+export function resolveGeminiModel(value, fallback = 'auto') {
+  const requested = value == null || String(value).trim() === '' ? fallback : String(value);
+  const key = normalizeModel(requested);
+  if (!key) {
+    throw new GeminiModelUnavailableError(
+      `Unknown Gemini model "${requested}". Available: ${GEMINI_MODEL_CHOICES.join(', ')}.`,
+      { requested, available: GEMINI_MODEL_CHOICES }
+    );
+  }
+  return key;
+}
+
 function wantsJson(argv) {
   for (const token of argv) {
     if (token === '--') return false;
@@ -277,9 +339,36 @@ function browserHints(error) {
   return ['Run `node src/cli.mjs doctor` to check Chrome and cookies locally.'];
 }
 
+function geminiHints(error) {
+  if (error instanceof GeminiLoginRequiredError) return [GEMINI_AUTH_HINT];
+  if (error instanceof GeminiModelUnavailableError) {
+    return [
+      'Gemini model access depends on the signed-in account. Run `node src/cli.mjs gemini models --json` to see enabled models, or sign in with `node src/cli.mjs gemini auth`.'
+    ];
+  }
+  if (error instanceof GeminiReasoningUnavailableError) {
+    return [
+      'Reasoning needs an entitled model/account. Sign in with `node src/cli.mjs gemini auth`, or retry without --reasoning.'
+    ];
+  }
+  if (error instanceof GeminiDomError && error.code === 'consent-required') {
+    return ['Accept the Google consent/cookie screen once in the dedicated Gemini Chrome window, then retry.'];
+  }
+  if (error instanceof GeminiTimeoutError) {
+    return ['Increase --timeout (milliseconds) or retry; Gemini may still be streaming.'];
+  }
+  if (error instanceof GeminiError) {
+    return [
+      'Check the Gemini window opened by `node src/cli.mjs gemini auth`, then run `node src/cli.mjs gemini models --json`.'
+    ];
+  }
+  return [];
+}
+
 function errorHints(error) {
   if (error instanceof GoogleRefusedError) return googleHints(error);
   if (error instanceof BrowserError) return browserHints(error);
+  if (error instanceof GeminiError) return geminiHints(error);
   if (error instanceof SessionExpiredError) {
     return ['Start a new conversation with `/new`, or retry; stateful chat reloads the session automatically.'];
   }
@@ -314,10 +403,16 @@ function redactDetails(details) {
 
 function detailsFor(error) {
   const details = {};
-  if (error instanceof GoogleRefusedError || error instanceof BrowserError || error instanceof SessionExpiredError) {
+  if (
+    error instanceof GoogleRefusedError ||
+    error instanceof BrowserError ||
+    error instanceof SessionExpiredError ||
+    error instanceof GeminiError
+  ) {
     Object.assign(details, redactDetails(error.details ?? {}));
   }
   if (error instanceof BrowserError && error.code) details.code = error.code;
+  if (error instanceof GeminiError && error.code) details.code = error.code;
   if (error instanceof UsageError && error.hint) details.hint = error.hint;
   return details;
 }
@@ -339,7 +434,11 @@ function printError(error, { json = false, showDetails = true } = {}) {
   }
 
   console.error(`ERROR: ${error?.message ?? String(error)}`);
-  const rich = error instanceof GoogleRefusedError || error instanceof BrowserError || error instanceof SessionExpiredError;
+  const rich =
+    error instanceof GoogleRefusedError ||
+    error instanceof BrowserError ||
+    error instanceof SessionExpiredError ||
+    error instanceof GeminiError;
   const details = detailsFor(error);
   if (showDetails && rich && Object.keys(details).length) console.error(JSON.stringify(details, null, 2));
   for (const hint of hints) console.error(`Hint: ${hint}`);
@@ -544,6 +643,186 @@ async function runDoctor(flags) {
   return report;
 }
 
+function geminiPort(flags) {
+  return flags.port ?? DEFAULT_GEMINI_PORT;
+}
+
+function geminiWarnings(warnings) {
+  for (const warning of warnings ?? []) console.error(`[warn] ${warning}`);
+}
+
+function assertGeminiUsable(session) {
+  if (session.status === 'login-required') {
+    throw new GeminiLoginRequiredError(
+      'Gemini requires a signed-in Google account. Sign in once in the dedicated Chrome window opened by `node src/cli.mjs gemini auth`, then retry. The CLI never reads or exports cookies.',
+      { stage: 'login', url: session.url }
+    );
+  }
+  if (session.status === 'consent-required') {
+    throw new GeminiDomError(
+      'consent-required',
+      'Google shows a consent/cookie screen. Accept it once in the dedicated Gemini Chrome window, then retry.',
+      { stage: 'consent', url: session.url }
+    );
+  }
+}
+
+function formatModelsTable(models) {
+  if (!Array.isArray(models) || models.length === 0) return 'No model rows returned by the Gemini picker.';
+  const header = { enabled: 'Enabled', checked: 'Checked', label: 'Label', model: 'Model', description: 'Description' };
+  const rows = models.map((model) => ({
+    enabled: model.enabled ? 'yes' : 'no',
+    checked: model.checked ? 'yes' : 'no',
+    label: String(model.label ?? ''),
+    model: String(model.model ?? ''),
+    description: String(model.description ?? '')
+  }));
+  const widths = {};
+  for (const key of Object.keys(header)) {
+    widths[key] = Math.max(header[key].length, ...rows.map((row) => row[key].length));
+  }
+  const format = (row) =>
+    [
+      row.enabled.padEnd(widths.enabled),
+      row.checked.padEnd(widths.checked),
+      row.label.padEnd(widths.label),
+      row.model.padEnd(widths.model),
+      row.description.padEnd(widths.description)
+    ].join('  ');
+  const separator = Object.keys(header)
+    .map((key) => '-'.repeat(widths[key]))
+    .join('  ');
+  return [format(header), separator, ...rows.map(format)].join('\n');
+}
+
+async function runGeminiAuth(flags) {
+  const session = await openGemini({
+    port: geminiPort(flags),
+    keepOpen: true,
+    headless: false
+  });
+
+  try {
+    const payload = {
+      ok: true,
+      action: 'auth',
+      url: session.url,
+      status: session.status,
+      warnings: session.warnings
+    };
+
+    if (flags.json) {
+      console.log(JSON.stringify(payload, null, 2));
+    } else {
+      console.log(`Gemini window: ${session.url}`);
+      console.log(`Status: ${session.status}`);
+      geminiWarnings(session.warnings);
+      if (session.status === 'login-required') {
+        console.log('Sign in to Google in the opened Chrome window. The CLI does not read or export cookies.');
+      } else if (session.status === 'consent-required') {
+        console.log('Accept the Google consent/cookie screen in the opened Chrome window, then retry.');
+      } else {
+        console.log('The Gemini window is ready. Sign-in is optional unless you need locked models.');
+      }
+      console.log('The window stays open. Run `node src/cli.mjs gemini models --json` when done.');
+    }
+  } finally {
+    // keepOpen leaves the browser/tab alive; close only detaches CDP and releases the handle.
+    await session.close();
+  }
+}
+
+async function runGeminiModels(flags) {
+  const session = await openGemini({ port: geminiPort(flags), keepOpen: false, headless: false });
+  try {
+    assertGeminiUsable(session);
+    const models = await listModels({ cdp: session.cdp });
+    if (flags.json) {
+      console.log(
+        JSON.stringify(
+          { ok: true, action: 'models', status: session.status, url: session.url, warnings: session.warnings, models },
+          null,
+          2
+        )
+      );
+    } else {
+      geminiWarnings(session.warnings);
+      console.log(`Gemini models (${session.status}):`);
+      console.log(formatModelsTable(models));
+    }
+  } finally {
+    await session.close();
+  }
+}
+
+async function runGeminiAsk(flags, prompt) {
+  if (!prompt) {
+    throw new UsageError('Prompt is empty. Usage: gagent gemini ask "..."', 'Pass the question after the ask action.');
+  }
+  const model = resolveGeminiModel(flags.model, 'auto');
+  const session = await openGemini({ port: geminiPort(flags), keepOpen: false, headless: false });
+  try {
+    assertGeminiUsable(session);
+    const result = await askGemini(prompt, {
+      cdp: session.cdp,
+      model,
+      reasoning: Boolean(flags.reasoning),
+      timeoutMs: flags.timeout ?? 120000
+    });
+    if (flags.json) {
+      console.log(
+        JSON.stringify({ ok: true, action: 'ask', status: session.status, ...result }, null, 2)
+      );
+    } else {
+      geminiWarnings(session.warnings);
+      geminiWarnings(result.warnings);
+      console.log(result.answer);
+    }
+  } finally {
+    await session.close();
+  }
+}
+
+async function runGeminiCode(flags, task) {
+  if (!task) {
+    throw new UsageError('Task is empty. Usage: gagent gemini code "..."', 'Pass the task after the code action.');
+  }
+  const model = resolveGeminiModel(flags.model, 'neon');
+  const reasoning = Boolean(flags.reasoning);
+  const session = await openGemini({ port: geminiPort(flags), keepOpen: false, headless: false });
+  try {
+    assertGeminiUsable(session);
+    if (!flags.yes) {
+      console.error('Note: shell/write_file are disabled without --yes. Read-only tools still work.');
+    }
+    const result = await runAgent(task, {
+      askFn: (prompt) =>
+        askGemini(prompt, {
+          cdp: session.cdp,
+          model,
+          reasoning,
+          timeoutMs: flags.timeout ?? 120000
+        }),
+      yes: Boolean(flags.yes),
+      maxSteps: flags.maxSteps ?? DEFAULT_MAX_STEPS,
+      onStep: (step) => {
+        if (!flags.json) {
+          console.error(`[${step.step}] ${step.tool} ${JSON.stringify(step.args)}`);
+          console.error(`    -> ${JSON.stringify(step.result).slice(0, 600)}`);
+        }
+      }
+    });
+    if (flags.json) {
+      console.log(JSON.stringify({ ok: !result.failed, action: 'code', model, reasoning, ...result }, null, 2));
+    } else {
+      console.log(result.final);
+    }
+    if (result.failed) process.exitCode = 1;
+  } finally {
+    await session.close();
+  }
+}
+
 export async function main(argv = process.argv.slice(2)) {
   const { command, flags, positional } = parseCliArgs(argv);
 
@@ -657,6 +936,24 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(result.final);
     }
     if (result.failed) process.exitCode = 1;
+    return;
+  }
+
+  if (command === 'gemini') {
+    const { action, prompt } = parseGeminiInvocation(positional);
+    if (action === 'auth') {
+      await runGeminiAuth(flags);
+      return;
+    }
+    if (action === 'models') {
+      await runGeminiModels(flags);
+      return;
+    }
+    if (action === 'ask') {
+      await runGeminiAsk(flags, prompt);
+      return;
+    }
+    await runGeminiCode(flags, prompt);
     return;
   }
 

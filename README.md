@@ -123,8 +123,19 @@ Mojo host page whose webview loads `https://gemini.google.com/app`. Its model
 picker (3.5 Flash-Lite, 4 Hydrogen, 4 Neon, 4 Carbon) and reasoning switch live
 in the Gemini web app. Anonymous sessions only enable Auto; Neon requires AI
 Pro and Carbon requires Ultra. See [docs/gemini-glic.md](docs/gemini-glic.md).
-A `gagent gemini` wrapper is planned; it will drive the logged-in web app via
-CDP and reuse the local tool loop.
+The CDP backend is in `src/gemini.mjs` (models, reasoning, ask, answer
+extraction). The CLI exposes:
+
+```powershell
+node src/cli.mjs gemini auth            # open a dedicated profile; sign in once
+node src/cli.mjs gemini models --json   # Auto/Hydrogen/Neon/Carbon availability
+node src/cli.mjs gemini ask "..." --model neon --reasoning
+node src/cli.mjs gemini code "..." --yes --model neon --reasoning
+```
+
+It drives the logged-in Gemini web app and reuses the local tool loop; it never
+exports account cookies. Anonymous sessions only enable Auto (verified live:
+Hydrogen/Neon/Carbon locked); Neon requires AI Pro and Carbon requires Ultra.
 
 ## Project layout
 

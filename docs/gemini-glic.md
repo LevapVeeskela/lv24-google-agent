@@ -103,7 +103,13 @@ for session/config RPCs (`otAQ7b`, `aPya6c`, `K4WWud`, `FQjvN`, `GPRiHf`,
 ## Status
 
 - Host page, Mojo interfaces, guest URL and model menu are mapped.
-- Anonymous profile: only Auto enabled.
-- A dedicated Chrome window is open on the Google sign-in page for owner
-  login; after login, capture the enabled `data-mode-id` values, the reasoning
-  switch and a real answer DOM, then implement `gagent gemini`.
+- `src/gemini.mjs` implements the CDP backend (models, reasoning, ask, answer
+  extraction, sanitized errors); `src/cli.mjs` exposes
+  `gemini auth|models|ask|code`.
+- Live anonymous `gemini models --port 9555`: Auto enabled
+  (`modeId=cf41b0e0dd7d53e5`), Hydrogen/Neon/Carbon locked. `neon`/reasoning
+  correctly raise typed unavailable errors.
+- Signed-in validation is pending owner login: enabled `data-mode-id` values,
+  reasoning toggle, real answer DOM and one `askGemini` prompt.
+- `gemini auth` opens a dedicated profile and leaves the window for sign-in;
+  account cookies are never exported by the CLI.
