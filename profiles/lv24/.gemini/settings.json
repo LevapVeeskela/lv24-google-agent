@@ -48,11 +48,48 @@
       "description": "Codegraph: symbol graph, call paths and blast radius."
     }
   },
+  "modelConfigs": {
+    "modelDefinitions": {
+      "lv24-auto": {
+        "displayName": "LV24 Auto (adaptive)",
+        "tier": "auto",
+        "isPreview": false,
+        "isVisible": true,
+        "dialogDescription": "Gemini web Auto: the app picks the model per prompt.",
+        "features": { "thinking": true, "multimodalToolUse": false }
+      },
+      "lv24-hydrogen": {
+        "displayName": "LV24 Hydrogen (fast)",
+        "tier": "flash",
+        "isPreview": false,
+        "isVisible": true,
+        "dialogDescription": "Gemini web Hydrogen: fast, everyday work.",
+        "features": { "thinking": false, "multimodalToolUse": false }
+      },
+      "lv24-neon": {
+        "displayName": "LV24 Neon (deep)",
+        "tier": "pro",
+        "isPreview": false,
+        "isVisible": true,
+        "dialogDescription": "Gemini web Neon: deeper analysis; the usual default.",
+        "features": { "thinking": true, "multimodalToolUse": false }
+      },
+      "lv24-flash": {
+        "displayName": "LV24 Flash-Lite (account)",
+        "tier": "flash-lite",
+        "isPreview": false,
+        "isVisible": true,
+        "dialogDescription": "Gemini web Flash-Lite: account-dependent.",
+        "features": { "thinking": false, "multimodalToolUse": false }
+      }
+    }
+  },
   "context": {
     "fileName": ["AGENTS.md"]
   },
   "experimental": {
-    "enableAgents": true
+    "enableAgents": true,
+    "dynamicModelConfiguration": true
   },
   "agents": {
     "overrides": {

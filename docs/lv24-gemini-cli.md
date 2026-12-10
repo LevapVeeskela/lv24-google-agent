@@ -70,6 +70,63 @@ request opens the signed-in Chrome profile
 Approval modes are the official ones: `plan` (read-only), `auto_edit`
 (auto-approve edits), `yolo` (all tools; use only in an isolated workspace).
 
+## Models and thinking
+
+The CLI sends the selected model in the request path
+(`/models/<name>:generateContent`); the gateway maps it to a Gemini web model.
+The profile adds `modelConfigs.modelDefinitions` for four proxy names and enables
+`experimental.dynamicModelConfiguration`, so the TUI `/model` dialog lists them
+and `/model set` accepts them without forking the CLI.
+
+| CLI model | Web model | Notes |
+| --- | --- | --- |
+| `lv24-auto` | Auto | adaptive; the web app picks per prompt |
+| `lv24-hydrogen` | Hydrogen | fast, everyday work |
+| `lv24-neon` | Neon | deeper analysis; the usual default |
+| `lv24-flash` | Flash-Lite | account-dependent |
+| `gemini-*-pro` | Neon | legacy Gemini name |
+| `gemini-*-flash` | Hydrogen | legacy Gemini name |
+| `gemini-*-flash-lite` | Flash-Lite | legacy Gemini name; matched first |
+| unknown legacy name | default | falls back to `LV24_GATEWAY_MODEL` or Neon |
+| `lv24-carbon`, `*ultra*`, `*carbon*` | — | rejected (Ultra/Carbon locked) |
+| unknown `lv24-*` | — | rejected (400) |
+
+```powershell
+# TUI: pick from the list or set explicitly
+/model
+/model set lv24-neon
+
+# headless
+lv24-gemini -p "Summarize this repo" --model lv24-neon --approval-mode plan --skip-trust
+```
+
+Precedence: explicit request model > `LV24_GATEWAY_MODEL` (only when you set it;
+the launcher no longer injects it) > `thinkingLevel` (`HIGH` -> Neon,
+`LOW`/`MEDIUM` -> Hydrogen) > default `neon`. An explicit model wins. The CLI's
+default `gemini-2.5-pro` is a legacy name and maps to Neon, so no `--model` is
+required for normal use.
+
+`LV24_GATEWAY_MODEL` is read by the gateway process that owns port 9778. A
+launcher that reuses an already running gateway cannot change its model: the
+value is ignored and the launcher logs a warning. Set the variable before the
+first launch or pass `--model` per run.
+
+Thinking: when no explicit model is requested, `thinkingLevel: HIGH` maps to
+Neon and `LOW`/`MEDIUM` to Hydrogen. This is a model proxy, not real reasoning
+control: the normal Gemini web app has no low/medium/high switch, and Glic
+reasoning levels remain unsupported.
+
+## Chat continuity
+
+The gateway keeps one Gemini web chat per conversation: one for the main
+`lv24-gemini` session and one per subagent task. A tool loop and later TUI
+prompts continue in the same chat by sending only the appended transcript. A new
+`lv24-gemini` process opens a new chat. A second launcher reuses the gateway on
+`127.0.0.1:9778`; exiting the launcher that owns it stops the gateway for
+sibling CLIs. Chat reuse waits until the restored chat renders at least the
+stored number of real `user-query` nodes; synthetic transcript records never
+count as history.
+
 ## Remote / web via Desktop Commander MCP
 
 The existing `lv24-desktop-commander-mcp` bridge already has a **Gemini CLI

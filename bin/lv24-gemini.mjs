@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -12,6 +13,28 @@ const PORT_ENV = process.env.LV24_GATEWAY_PORT?.trim();
 const PORT = PORT_ENV ? Number(PORT_ENV) : 9778;
 const HOME = path.join(ROOT, '.gagent', 'gemini-cli-home');
 const LOG = path.join(ROOT, '.gagent', 'gemini-gateway.log');
+
+// One launcher process = one logical session. The header is the only
+// conversation handle when the gateway is shared, so keep the user's own
+// headers and append ours instead of replacing them.
+const sessionId = randomUUID();
+const sessionHeader = `X-LV24-Session: ${sessionId}`;
+const customHeaders = [
+  ...(process.env.GEMINI_CLI_CUSTOM_HEADERS || '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean)
+    // Exactly one session header per process: drop stale values from the
+    // inherited env, keep every other user-supplied header.
+    .filter((header) => header.split(':')[0].trim().toLowerCase() !== 'x-lv24-session'),
+  sessionHeader
+].join(', ');
+
+// stdout is the stream-json bridge channel: diagnostics go to stderr only.
+if (process.env.LV24_GEMINI_DEBUG === '1') {
+  console.error(`session=${sessionId}`);
+  console.error(`headers=${customHeaders}`);
+}
 
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   console.error(
@@ -217,8 +240,7 @@ if (probe.state === 'ours') {
     cwd: ROOT,
     env: {
       ...process.env,
-      LV24_GATEWAY_PORT: String(PORT),
-      LV24_GATEWAY_MODEL: process.env.LV24_GATEWAY_MODEL || 'neon'
+      LV24_GATEWAY_PORT: String(PORT)
     },
     stdio: ['ignore', 'pipe', 'pipe']
   });
@@ -278,7 +300,8 @@ cli = spawn(process.execPath, [CLI, ...process.argv.slice(2)], {
     GEMINI_CLI_HOME: HOME,
     GOOGLE_GEMINI_BASE_URL: `http://127.0.0.1:${PORT}`,
     GEMINI_API_KEY: 'dummy',
-    GEMINI_CLI_AUTH_OVERRIDE: 'gateway'
+    GEMINI_CLI_AUTH_OVERRIDE: 'gateway',
+    GEMINI_CLI_CUSTOM_HEADERS: customHeaders
   },
   stdio: 'inherit'
 });

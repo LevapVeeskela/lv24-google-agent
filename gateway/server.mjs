@@ -13,26 +13,43 @@
  *   `functionCall` parts with unique ids in one candidate/SSE event, so the CLI
  *   scheduler batches them in parallel;
  * - answers JSON-schema classifier calls locally (never hits the web);
- * - starts a fresh Gemini chat per request so contexts never mix.
+ * - reuses one Gemini chat per session/subagent conversation (LRU keyed by
+ *   session id + agent identity), sending only appended transcript records when
+ *   the stored chat URL is available, and falls back to a fresh chat otherwise.
  *
  * Everything below the HTTP handlers is pure and exported for tests.
  */
 import http from 'node:http';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
   GEMINI_APP_URL,
   askGemini,
   composerReadinessExpression,
   isComposerReady,
+  normalizeModel,
   openGemini
 } from '../src/gemini.mjs';
 
 export { GEMINI_APP_URL };
 
 const PORT = Number(process.env.LV24_GATEWAY_PORT || 9778);
-const MODEL = process.env.LV24_GATEWAY_MODEL || 'neon';
+const DEFAULT_MODEL = 'neon';
+const MODEL = process.env.LV24_GATEWAY_MODEL || DEFAULT_MODEL;
 const TIMEOUT_MS = Number(process.env.LV24_GATEWAY_TIMEOUT_MS || 180000);
+const SESSION_HEADER = 'x-lv24-session';
+const DEFAULT_SESSION_ID = 'default';
+export const CHAT_STORE_LIMIT = 50;
+const HISTORY_TIMEOUT_MS = Number(process.env.LV24_GATEWAY_HISTORY_MS || 30000);
+const HISTORY_POLL_MS = 200;
+const HISTORY_RETRY_MS = 2000;
+const NAVIGATION_TIMEOUT_MS = Number(process.env.LV24_GATEWAY_NAVIGATION_MS || 10000);
+const GEMINI_ORIGIN = new URL(GEMINI_APP_URL).origin;
+
+/** Model names advertised to the CLI; Carbon stays locked. */
+export const MODEL_CHOICES = Object.freeze(['lv24-auto', 'lv24-hydrogen', 'lv24-neon', 'lv24-flash']);
+const WEB_MODEL_KEYS = new Set(['auto', 'hydrogen', 'neon', 'flash']);
 
 export const PROMPT_MAX_CHARS = 100000;
 
@@ -77,6 +94,329 @@ function enqueue(task) {
   const run = queue.then(task, task);
   queue = run.catch(() => {});
   return run;
+}
+
+// ---------------------------------------------------------------------------
+// Conversation identity, chat store and continuation helpers
+// ---------------------------------------------------------------------------
+
+/** Session id from `X-LV24-Session`; comma-joined values keep the last one. */
+export function sessionIdFromHeaders(headers) {
+  const raw = headers?.[SESSION_HEADER] ?? headers?.['X-LV24-Session'];
+  const text = Array.isArray(raw) ? raw.join(',') : typeof raw === 'string' ? raw : '';
+  const values = text
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean);
+  return values.length ? values[values.length - 1] : DEFAULT_SESSION_ID;
+}
+
+export function sha1Hex(value) {
+  return createHash('sha1').update(String(value ?? ''), 'utf8').digest('hex');
+}
+
+/** First non-empty user text in the ordered transcript. */
+export function firstUserText(contents) {
+  const list = Array.isArray(contents) ? contents : [];
+  for (const content of list) {
+    const role = typeof content?.role === 'string' && content.role ? content.role.toLowerCase() : 'user';
+    if (role !== 'user') continue;
+    const parts = Array.isArray(content?.parts) ? content.parts : [];
+    for (const part of parts) {
+      if (typeof part?.text === 'string' && part.text.trim()) return part.text;
+    }
+  }
+  return '';
+}
+
+export const MAIN_SYSTEM_MARKER = 'You are Gemini CLI';
+
+export function isMainAgent(body) {
+  return systemText(body).includes(MAIN_SYSTEM_MARKER);
+}
+
+/** `sha1(system first 200 chars):sha1(first user text)` for a subagent. */
+export function subagentConversationKey(body) {
+  const system = systemText(body).slice(0, 200);
+  return `${sha1Hex(system)}:${sha1Hex(firstUserText(body?.contents))}`;
+}
+
+/** `sessionId|main` or `sessionId|<subagentKey>`. */
+export function conversationKey(body, sessionId = DEFAULT_SESSION_ID) {
+  const session = String(sessionId ?? '').trim() || DEFAULT_SESSION_ID;
+  return `${session}|${isMainAgent(body) ? 'main' : subagentConversationKey(body)}`;
+}
+
+/** Process-wide chat store: conversation key -> `{ url, records }`. */
+export const chatStore = new Map();
+
+export function chatStoreGet(store, key) {
+  if (!store.has(key)) return null;
+  const entry = store.get(key);
+  store.delete(key);
+  store.set(key, entry);
+  return entry;
+}
+
+export function chatStoreSet(store, key, entry, limit = CHAT_STORE_LIMIT) {
+  store.delete(key);
+  store.set(key, entry);
+  const cap = Number.isInteger(limit) && limit > 0 ? limit : CHAT_STORE_LIMIT;
+  while (store.size > cap) {
+    const oldest = store.keys().next().value;
+    store.delete(oldest);
+  }
+  return entry;
+}
+
+/** Strict prefix extension by JSON identity; compression breaks it on purpose. */
+export function isPrefixExtension(previous, next) {
+  const prev = Array.isArray(previous) ? previous : [];
+  const incoming = Array.isArray(next) ? next : [];
+  if (!prev.length || incoming.length <= prev.length) return false;
+  return JSON.stringify(prev) === JSON.stringify(incoming.slice(0, prev.length));
+}
+
+/** `https://gemini.google.com/app/<hex>` or null; query and hash are dropped. */
+export function normalizeChatUrl(value) {
+  const text = String(value ?? '').trim();
+  if (!text) return null;
+  let parsed;
+  try {
+    parsed = new URL(text, GEMINI_ORIGIN);
+  } catch {
+    return null;
+  }
+  if (parsed.origin !== GEMINI_ORIGIN) return null;
+  const match = /^\/app\/([0-9a-f]+)$/i.exec(parsed.pathname);
+  if (!match) return null;
+  return `${GEMINI_ORIGIN}/app/${match[1].toLowerCase()}`;
+}
+
+/** First non-empty user text in the stored transcript (the real prompt). */
+export function firstUserTextFromRecords(records) {
+  const list = Array.isArray(records) ? records : [];
+  for (const record of list) {
+    if (record?.kind === 'text' && record?.role === 'user' && typeof record.text === 'string' && record.text.trim()) {
+      return record.text;
+    }
+  }
+  return '';
+}
+
+/** Number of rendered `user-query` nodes. */
+export function userQueryCountExpression() {
+  return "document.querySelectorAll('user-query').length";
+}
+
+/** Read the rendered user-query count; null when unreadable. */
+export async function readUserQueryCount(cdp) {
+  if (!cdp || typeof cdp.call !== 'function') return null;
+  try {
+    const response = await cdp.call('Runtime.evaluate', {
+      expression: userQueryCountExpression(),
+      returnByValue: true
+    });
+    const count = Number(response?.result?.value);
+    return Number.isFinite(count) && count >= 0 ? Math.floor(count) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Page-load probe: navigation is complete and the live pathname is known. */
+export function navigationProbeExpression() {
+  return "(() => ({ ready: document.readyState === 'complete', path: String(location.pathname || '') }))()";
+}
+
+/**
+ * History probe: user-query count plus a selector-independent fallback (title
+ * and the first, real user prompt in the rendered body).
+ */
+export function historyProbeExpression(firstUserText = '') {
+  const needle = JSON.stringify(String(firstUserText ?? ''));
+  return [
+    '(() => {',
+    "const title = String(document.title || '').trim();",
+    `const needle = ${needle};`,
+    "const body = String(document.body ? document.body.innerText : '');",
+    'return {',
+    `count: ${userQueryCountExpression()},`,
+    'title,',
+    'hasFirstUserText: needle ? body.includes(needle) : false',
+    '};',
+    '})()'
+  ].join(' ');
+}
+
+export async function readLocationHref(cdp) {
+  if (!cdp || typeof cdp.call !== 'function') return null;
+  const response = await cdp.call('Runtime.evaluate', { expression: 'location.href', returnByValue: true });
+  const href = response?.result?.value;
+  return typeof href === 'string' && href ? href : null;
+}
+
+/** Wait for `readyState === 'complete'` and the exact stored chat path. */
+export async function waitForNavigation(
+  cdp,
+  expectedPath,
+  { timeoutMs = NAVIGATION_TIMEOUT_MS, pollMs = HISTORY_POLL_MS } = {}
+) {
+  if (!cdp || typeof cdp.call !== 'function') return { ready: false, reason: 'no-cdp', path: '' };
+  const started = Date.now();
+  const deadline = started + Math.max(0, timeoutMs);
+  let last = { ready: false, path: '' };
+  do {
+    try {
+      const response = await cdp.call('Runtime.evaluate', {
+        expression: navigationProbeExpression(),
+        returnByValue: true
+      });
+      const value = response?.result?.value;
+      if (value && typeof value === 'object') {
+        last = { ready: Boolean(value.ready), path: String(value.path ?? '') };
+      }
+    } catch {
+      last = { ready: false, path: '' };
+    }
+    if (last.ready) {
+      if (last.path === expectedPath) return { ready: true, path: last.path, waitedMs: Date.now() - started };
+      return { ready: false, reason: 'redirected', path: last.path, expectedPath };
+    }
+    if (Date.now() < deadline) await sleep(Math.max(1, pollMs));
+  } while (Date.now() < deadline);
+  return { ready: false, reason: 'navigation-timeout', path: last.path, expectedPath };
+}
+
+/**
+ * Poll until the restored chat proves it fully rendered: the rendered
+ * `user-query` count reaches the per-chat metadata, with the title + first
+ * prompt fallback allowed only when a single turn is expected.
+ */
+export async function waitForHistoryRender(
+  cdp,
+  {
+    timeoutMs = HISTORY_TIMEOUT_MS,
+    pollMs = HISTORY_POLL_MS,
+    firstUserText = '',
+    minUserQueries = 1,
+    renavigate = null,
+    retryAfterMs = HISTORY_RETRY_MS
+  } = {}
+) {
+  const minimum = Math.max(1, Math.floor(Number(minUserQueries) || 1));
+  if (!cdp || typeof cdp.call !== 'function') {
+    return { ready: false, reason: 'no-cdp', count: 0, expected: minimum };
+  }
+  const started = Date.now();
+  const deadline = started + Math.max(0, timeoutMs);
+  const probe = historyProbeExpression(firstUserText);
+  let count = 0;
+  let title = '';
+  let hasFirstUserText = false;
+  let retried = false;
+  do {
+    try {
+      const response = await cdp.call('Runtime.evaluate', { expression: probe, returnByValue: true });
+      const value = response?.result?.value;
+      if (value && typeof value === 'object') {
+        count = Number(value.count ?? 0) || 0;
+        title = typeof value.title === 'string' ? value.title : '';
+        hasFirstUserText = Boolean(value.hasFirstUserText);
+      }
+    } catch {
+      count = 0;
+      title = '';
+      hasFirstUserText = false;
+    }
+    const fallback = minimum === 1 && title !== '' && hasFirstUserText;
+    if (count >= minimum || fallback) {
+      return { ready: true, count, expected: minimum, title, waitedMs: Date.now() - started };
+    }
+    if (!retried && renavigate && count === 0 && Date.now() - started >= retryAfterMs) {
+      retried = true;
+      try {
+        await renavigate();
+      } catch {}
+    }
+    if (Date.now() < deadline) await sleep(Math.max(1, pollMs));
+  } while (Date.now() < deadline);
+  return { ready: false, reason: 'history-not-ready', count, expected: minimum, title, retried };
+}
+
+/** Keep the stored chat URL when the app retargeted to another chat. */
+export function resolveContinueUrl(storedUrl, captured) {
+  if (captured && captured !== storedUrl) {
+    return {
+      url: storedUrl,
+      warning: `chat URL changed from ${storedUrl} to ${captured}; keeping the stored chat`
+    };
+  }
+  return { url: storedUrl, warning: null };
+}
+
+/** Never lower the stored expectation; null keeps it unchanged. */
+export function mergeUserQueries(stored, measured) {
+  const base = Math.max(1, Math.floor(Number(stored) || 1));
+  if (measured === null || measured === undefined) return base;
+  const value = Number(measured);
+  return Number.isFinite(value) && value >= 0 ? Math.max(base, Math.floor(value)) : base;
+}
+
+/**
+ * Store the post-answer chat state. A retargeted URL deletes the entry so the
+ * next request opens a clean chat; a null count keeps the stored expectation.
+ */
+export function updateChatEntry(
+  store,
+  key,
+  { mode = 'new', stored = null, captured = null, records = [], countAfter = null } = {}
+) {
+  if (mode === 'continue' && stored?.url) {
+    const resolution = resolveContinueUrl(stored.url, captured);
+    if (resolution.warning) {
+      store.delete(key);
+      return { stored: false, url: null, userQueries: null, warning: resolution.warning };
+    }
+    const userQueries = mergeUserQueries(stored.userQueries, countAfter);
+    chatStoreSet(store, key, { url: resolution.url, records, userQueries });
+    return { stored: true, url: resolution.url, userQueries, warning: null };
+  }
+  if (captured) {
+    const userQueries = countAfter === null ? 1 : countAfter;
+    chatStoreSet(store, key, { url: captured, records, userQueries });
+    return { stored: true, url: captured, userQueries, warning: null };
+  }
+  return { stored: false, url: null, userQueries: null, warning: null };
+}
+
+/** Navigate to a stored chat, verify the path, then wait for its history. */
+export async function openChat(session, url, options = {}) {
+  const cdp = session?.cdp;
+  if (!cdp || typeof cdp.call !== 'function') return { opened: false, reason: 'no-cdp' };
+  const target = normalizeChatUrl(url);
+  if (!target) return { opened: false, reason: 'bad-url' };
+  const expectedPath = new URL(target).pathname;
+  const navigate = async () => {
+    await cdp.call('Page.navigate', { url: target });
+    await cdp.call('Page.bringToFront').catch(() => {});
+  };
+  await navigate();
+  const navigation = await waitForNavigation(cdp, expectedPath, {
+    timeoutMs: options.navigationTimeoutMs ?? NAVIGATION_TIMEOUT_MS,
+    pollMs: options.pollMs
+  }).catch((error) => ({ ready: false, reason: error.message }));
+  if (!navigation.ready) {
+    return {
+      opened: false,
+      reason: navigation.reason ?? 'navigation-failed',
+      path: navigation.path,
+      count: 0,
+      expected: 1
+    };
+  }
+  const history = await waitForHistoryRender(cdp, { ...options, renavigate: navigate });
+  return history.ready ? { opened: true, url: target, ...history } : { opened: false, ...history };
 }
 
 // ---------------------------------------------------------------------------
@@ -219,6 +559,121 @@ export const OUTPUT_CONTRACT = [
   'If no tool is needed, answer with {"final":"..."}.',
   '</output_contract>'
 ].join('\n');
+
+/**
+ * Continuation prompt: only the appended records. The system prompt, tool
+ * declarations and the earlier transcript already live in the stored chat.
+ */
+export function buildDeltaPrompt(records) {
+  const transcript = recordsToText(Array.isArray(records) ? records : []);
+  return [
+    '<continue>',
+    'The system prompt, the tool declarations and the whole transcript before this delta are already in this chat. Continue the same task from where it stopped.',
+    `<transcript>\n${transcript || '(empty delta)'}\n</transcript>`,
+    OUTPUT_CONTRACT
+  ].join('\n\n');
+}
+
+// ---------------------------------------------------------------------------
+// Model selection
+// ---------------------------------------------------------------------------
+
+export function stripModelPrefix(name) {
+  return String(name ?? '')
+    .trim()
+    .replace(/^lv24-/i, '');
+}
+
+/** Model name from `.../models/<name>:generateContent`; null for the list route. */
+export function requestedModelFromUrl(url) {
+  const match = /\/models\/([^/:?#]+)/.exec(String(url ?? ''));
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
+/** `HIGH` | `LOW` | `MEDIUM` | null from `generationConfig.thinkingConfig`. */
+export function thinkingLevelFromBody(body) {
+  const raw = body?.generationConfig?.thinkingConfig?.thinkingLevel;
+  if (raw === undefined || raw === null || raw === '') return null;
+  return String(raw).trim().toUpperCase() || null;
+}
+
+export function thinkingLevelToModel(level) {
+  const key = String(level ?? '').trim().toUpperCase();
+  if (key === 'HIGH') return 'neon';
+  if (key === 'LOW' || key === 'MEDIUM') return 'hydrogen';
+  return null;
+}
+
+/** Legacy Gemini model names (no `lv24-` prefix) -> web alias, carbon or null. */
+export function legacyModelMapping(name) {
+  const text = String(name ?? '').trim().toLowerCase();
+  if (!text) return null;
+  if (text.includes('ultra') || text.includes('carbon')) return 'carbon';
+  if (text.includes('flash-lite')) return 'flash';
+  if (text.includes('flash')) return 'hydrogen';
+  if (text.includes('pro')) return 'neon';
+  if (text === 'auto') return 'auto';
+  return null;
+}
+
+/**
+ * Resolve the web model alias:
+ * explicit request > `LV24_GATEWAY_MODEL` > thinkingLevel > `neon`.
+ * `lv24-*` names stay strict; legacy Gemini names map, otherwise the configured
+ * default is used with a warning instead of a 400.
+ */
+export function resolveModelSelection({ requested = null, thinkingLevel = null, envModel = '' } = {}) {
+  const explicit = String(requested ?? '').trim();
+  const envKey = normalizeModel(stripModelPrefix(envModel));
+  const fallbackAlias = envKey && WEB_MODEL_KEYS.has(envKey) ? envKey : DEFAULT_MODEL;
+  if (explicit) {
+    if (/^lv24-/i.test(explicit)) {
+      const key = normalizeModel(stripModelPrefix(explicit));
+      if (key === 'carbon') return { error: 'carbon-locked', requested: explicit, choices: [...MODEL_CHOICES] };
+      if (!key || !WEB_MODEL_KEYS.has(key)) {
+        return { error: 'unknown-model', requested: explicit, choices: [...MODEL_CHOICES] };
+      }
+      return { alias: key, source: 'request' };
+    }
+    const legacy = legacyModelMapping(explicit);
+    if (legacy === 'carbon') return { error: 'carbon-locked', requested: explicit, choices: [...MODEL_CHOICES] };
+    if (legacy) return { alias: legacy, source: 'legacy' };
+    return {
+      alias: fallbackAlias,
+      source: 'legacy-fallback',
+      warning: `unknown legacy model "${explicit}"; using "${fallbackAlias}"`
+    };
+  }
+  if (envKey && WEB_MODEL_KEYS.has(envKey)) return { alias: envKey, source: 'env' };
+  const mapped = thinkingLevelToModel(thinkingLevel);
+  if (mapped) return { alias: mapped, source: 'thinking' };
+  return { alias: DEFAULT_MODEL, source: 'default' };
+}
+
+export class GatewayModelError extends Error {
+  constructor(message, { choices = MODEL_CHOICES } = {}) {
+    super(message);
+    this.name = 'GatewayModelError';
+    this.statusCode = 400;
+    this.choices = [...choices];
+  }
+}
+
+/** Turn a resolver result into `{ alias, source }` or throw a 400 error. */
+export function modelSelectionOrThrow(selection) {
+  if (!selection?.error) return selection;
+  const choices = MODEL_CHOICES.join(', ');
+  const message =
+    selection.error === 'carbon-locked'
+      ? `Model "${selection.requested}" is locked (Carbon needs a paid Google AI tier). Available: ${choices}.`
+      : `Unknown model "${selection.requested}". Available: ${choices}.`;
+  throw new GatewayModelError(message, { choices: MODEL_CHOICES });
+}
 
 /**
  * Build the prompt plus budget stats. The returned object lets the handler log
@@ -593,7 +1048,7 @@ export function formatSse(payload) {
 }
 
 // ---------------------------------------------------------------------------
-// Fresh chat per request
+// Chat lifecycle
 // ---------------------------------------------------------------------------
 
 async function readComposerState(cdp) {
@@ -605,8 +1060,8 @@ async function readComposerState(cdp) {
 }
 
 /**
- * Replay each request into a new chat: navigate to the bare app URL, then wait
- * briefly for the composer. Best effort — the caller logs and continues.
+ * Open a fresh chat: navigate to the bare app URL, then wait briefly for the
+ * composer. Best effort — the caller logs and continues.
  */
 export async function resetChat(session, { timeoutMs = RESET_TIMEOUT_MS, pollMs = RESET_POLL_MS } = {}) {
   const cdp = session?.cdp;
@@ -628,7 +1083,25 @@ export async function resetChat(session, { timeoutMs = RESET_TIMEOUT_MS, pollMs 
   return { reset: false, reason: 'composer-not-ready', state: last };
 }
 
-async function handleGenerate(body, { requestBytes = 0 } = {}) {
+/** First eight hex chars of the conversation key, for logs. */
+function shortKeyLabel(key) {
+  return sha1Hex(key).slice(0, 8);
+}
+
+async function captureChatUrl(session, result) {
+  const direct = normalizeChatUrl(result?.url);
+  if (direct) return direct;
+  try {
+    return normalizeChatUrl(await readLocationHref(session?.cdp));
+  } catch {
+    return null;
+  }
+}
+
+async function handleGenerate(
+  body,
+  { requestBytes = 0, sessionId = DEFAULT_SESSION_ID, requestedModel = null } = {}
+) {
   const config = body?.generationConfig ?? {};
   const mime = String(config.responseMimeType ?? '')
     .split(';')[0]
@@ -638,30 +1111,83 @@ async function handleGenerate(body, { requestBytes = 0 } = {}) {
     return { kind: 'json', value: jsonForSchema(config.responseJsonSchema ?? config.responseSchema) };
   }
 
-  const { prompt, stats } = planPrompt(body);
-  if (!stats.totalTurns) throw new Error('No user prompt found in request');
+  const selection = modelSelectionOrThrow(
+    resolveModelSelection({
+      requested: requestedModel,
+      thinkingLevel: thinkingLevelFromBody(body),
+      envModel: process.env.LV24_GATEWAY_MODEL || ''
+    })
+  );
+  if (selection.warning) console.error(`gateway model fallback: ${selection.warning}`);
 
+  const records = transcriptRecords(body.contents);
+  if (!records.length) throw new Error('No user prompt found in request');
+
+  const key = conversationKey(body, sessionId);
+  const stored = chatStoreGet(chatStore, key);
   const toolNames = toolDeclarations(body).map((tool) => tool.name);
   const session = await getSession();
-  const reset = await resetChat(session).catch((error) => ({ reset: false, reason: error.message }));
-  if (!reset.reset) {
-    console.error(`gateway chat reset failed: ${reset.reason ?? 'unknown'} (continuing in the current chat)`);
+
+  let mode = 'new';
+  let prompt = null;
+  let stats = null;
+
+  if (stored?.url && isPrefixExtension(stored.records, records)) {
+    const storedUserQueries = Math.max(1, Math.floor(Number(stored.userQueries) || 1));
+    const opened = await openChat(session, stored.url, {
+      firstUserText: firstUserTextFromRecords(stored.records),
+      minUserQueries: storedUserQueries
+    }).catch((error) => ({
+      opened: false,
+      reason: error.message,
+      count: 0,
+      expected: storedUserQueries
+    }));
+    if (opened.opened) {
+      mode = 'continue';
+      prompt = buildDeltaPrompt(records.slice(stored.records.length));
+    } else {
+      console.error(
+        `gateway chat continue failed: ${opened.reason ?? 'unknown'} ` +
+          `count=${opened.count ?? 0}/${opened.expected ?? storedUserQueries} (falling back to a new chat)`
+      );
+    }
+  }
+
+  if (mode === 'new') {
+    chatStore.delete(key);
+    const planned = planPrompt(body);
+    prompt = planned.prompt;
+    stats = planned.stats;
+    const reset = await resetChat(session).catch((error) => ({ reset: false, reason: error.message }));
+    if (!reset.reset) {
+      console.error(`gateway chat reset failed: ${reset.reason ?? 'unknown'} (continuing in the current chat)`);
+    }
   }
 
   const result = await askGemini(prompt, {
     cdp: session.cdp,
-    model: MODEL,
+    model: selection.alias,
     glic: false,
     timeoutMs: TIMEOUT_MS
   });
+
+  const captured = await captureChatUrl(session, result);
+  const countAfter = await readUserQueryCount(session.cdp);
+  const update = updateChatEntry(chatStore, key, { mode, stored, captured, records, countAfter });
+  if (update.warning) console.error(`gateway chat URL mismatch: ${update.warning}`);
+  const entryUrl = update.url;
+  const userQueries = update.userQueries ?? 1;
+
   const parsed = parseModelAnswers(result.answer, toolNames);
   const callCount = parsed.calls?.length ?? 0;
   console.log(
-    `gateway request bytes=${requestBytes} promptChars=${stats.promptChars}/${stats.maxChars} ` +
-      `promptBytes=${Buffer.byteLength(prompt, 'utf8')} ` +
-      `resultsTrimmed=${stats.resultsTrimmed} turnsDropped=${stats.turnsDropped} ` +
-      `toolsShortened=${stats.toolsShortened} overBudget=${stats.overBudget} calls=${callCount} ` +
-      `answerChars=${String(result.answer ?? '').length}`
+    `gateway chat=${mode} key=${shortKeyLabel(key)} url=${entryUrl ?? '-'} userQueries=${entryUrl ? userQueries : '-'} ` +
+      `model=${selection.alias} ` +
+      `modelSource=${selection.source} bytes=${requestBytes} promptChars=${prompt.length} ` +
+      `resultsTrimmed=${stats?.resultsTrimmed ?? 0} turnsDropped=${stats?.turnsDropped ?? 0} ` +
+      `toolsShortened=${stats?.toolsShortened ?? 0} overBudget=${Boolean(stats?.overBudget)} ` +
+      `calls=${callCount} answerChars=${String(result.answer ?? '').length}`
   );
   return parsed.calls ? { kind: 'calls', calls: parsed.calls } : { kind: 'text', text: parsed.text };
 }
@@ -674,13 +1200,11 @@ async function handleGenerate(body, { requestBytes = 0 } = {}) {
 export function modelsPayload(model = MODEL) {
   return {
     servedModel: model,
-    models: [
-      {
-        name: 'models/gemini-2.5-pro',
-        displayName: 'LV24 Gemini Web',
-        supportedGenerationMethods: ['generateContent', 'streamGenerateContent', 'countTokens']
-      }
-    ]
+    models: MODEL_CHOICES.map((name) => ({
+      name: `models/${name}`,
+      displayName: 'LV24 Gemini Web',
+      supportedGenerationMethods: ['generateContent', 'streamGenerateContent', 'countTokens']
+    }))
   };
 }
 
@@ -725,12 +1249,28 @@ export function createGatewayServer() {
 
       const stream = /streamGenerateContent/i.test(url);
       try {
-        const result = await enqueue(() => handleGenerate(body, { requestBytes: bodyText.length }));
+        const result = await enqueue(() =>
+          handleGenerate(body, {
+            requestBytes: bodyText.length,
+            sessionId: sessionIdFromHeaders(req.headers),
+            requestedModel: requestedModelFromUrl(url)
+          })
+        );
         sendApiResult(res, result, stream);
       } catch (error) {
+        const status = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
         console.error(`gateway error: ${error.message}`);
-        res.writeHead(500, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: { code: 500, message: error.message, status: 'INTERNAL' } }));
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: status,
+              message: error.message,
+              status: status === 400 ? 'INVALID_ARGUMENT' : 'INTERNAL',
+              ...(Array.isArray(error?.choices) ? { choices: error.choices } : {})
+            }
+          })
+        );
       }
     });
   });

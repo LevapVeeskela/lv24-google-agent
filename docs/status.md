@@ -10,14 +10,16 @@ gateway-reuse change in `bin/lv24-gemini.mjs` and the launcher smoke
 | Area | Status | Evidence |
 |---|---|---|
 | Vendored CLI | ? built | `gemini-cli/` (Apache-2.0, upstream `35ffa2f5c`), `npm ci` + bundle |
-| Gateway v2 | ? 29 tests | faithful system prompt/transcript/tool schemas, 1..N calls, local classifier, fresh chat, 100K budget (`LV24_GATEWAY_MAX_CHARS`) |
+| Gateway v2 | ? 55 tests | faithful system prompt/transcript/tool schemas, 1..N calls, local classifier, session-scoped chat reuse, model/thinking mapping, 100K budget (`LV24_GATEWAY_MAX_CHARS`) |
+| Model selection | ? profile + gateway | `lv24-auto/hydrogen/neon/flash` in the TUI `/model` picker and `--model`; legacy `gemini-*-pro/flash/flash-lite` names map too; optional `LV24_GATEWAY_MODEL` (see `docs/lv24-gemini-cli.md`) |
+| Chat continuity | ? wired | one web chat per CLI session and tool loop; a new process or subagent opens a new chat (design: `docs/superpowers/specs/2026-12-10-chat-sessions-and-models-design.md`) |
 | Text round-trip | ? live | `lv24-gemini -p "Say exactly: profile-ok"` -> `profile-ok` |
 | Tool loop | ? live | `list_directory` executed by the official CLI; real file list returned |
 | Swarm | ? live | two `invoke_agent` calls started 3 ms apart, both success (171 s) |
 | Skills | ? live | 15 superpowers skills linked; `activate_skill` returned the first `verification-before-completion` checklist item |
 | MCP | ? live | `mcp_brain_brain_open` returned the project goal and next action |
 | Profile | ? 18 checks | `profiles/lv24/.gemini` (4 MCP servers with allowlists, 4 agents, `/swarm`, `/review`), synced by the launcher |
-| Full suite | ? 288/288 | `npm test` |
+| Full suite | ? 314/314 | `npm test` |
 
 Profile sync is additive and idempotent: gateway auth wins, `mcpServers` is
 profile-owned (removed servers are pruned), and the old 77 KB
@@ -56,7 +58,7 @@ before re-adding. `filesystem` is intentionally absent (built-in tools cover it)
 | HTTP tests | ✅ 38 tests | cookies, redirects, redaction, entity decoding |
 | CLI tests | ✅ 33 tests | stateful chat, piped EOF, flags, doctor, JSON errors |
 | Session tests | ✅ 17 tests | `folif` turn 1/2, `mstk`, expiry |
-| Full suite | ✅ 288/288 | `npm test` (includes 29 gateway + 11 profile tests) |
+| Full suite | ✅ 314/314 | `npm test` (includes 55 gateway + 11 profile tests) |
 | Gemini Glic backend | ✅ | `src/gemini.mjs`; normal web app ask works with Neon; Glic UI/model/reasoning parsed; Glic chat not usable in a normal tab |
 | Gemini CLI integration | ✅ 20 tests | `gemini auth/models/ask/code`; normal models Auto/Hydrogen/Neon (Carbon locked) |
 | Gemini normal coding | ✅ live | `gemini code --model neon` read `package.json` via `read_file` and answered name/version |
