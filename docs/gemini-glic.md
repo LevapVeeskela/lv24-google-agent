@@ -106,10 +106,35 @@ for session/config RPCs (`otAQ7b`, `aPya6c`, `K4WWud`, `FQjvN`, `GPRiHf`,
 - `src/gemini.mjs` implements the CDP backend (models, reasoning, ask, answer
   extraction, sanitized errors); `src/cli.mjs` exposes
   `gemini auth|models|ask|code`.
-- Live anonymous `gemini models --port 9555`: Auto enabled
-  (`modeId=cf41b0e0dd7d53e5`), Hydrogen/Neon/Carbon locked. `neon`/reasoning
-  correctly raise typed unavailable errors.
-- Signed-in validation is pending owner login: enabled `data-mode-id` values,
-  reasoning toggle, real answer DOM and one `askGemini` prompt.
+- Live anonymous `gemini models --port 9555`: Auto enabled; Hydrogen/Neon/Carbon
+  locked. `neon`/reasoning correctly raise typed unavailable errors.
 - `gemini auth` opens a dedicated profile and leaves the window for sign-in;
   account cookies are never exported by the CLI.
+
+## Signed-in live findings (Paul / Google AI Pro)
+
+- Normal Gemini web app (no `X-Glic` headers) works: model menu exposes Auto,
+  4 Hydrogen and 4 Neon; 4 Carbon is locked (`upsell_MODE_CATEGORY_ULTRA`,
+  Ultra required). `askGemini(model: neon)` answered normally.
+- With `X-Glic: 1` + 420x900 viewport before navigation, the app renders the
+  **Glic side-panel UI**: Auto / Hydrogen / Neon / Carbon (locked) plus
+  «Уровень рассуждений» (Низкий / Средний / Высокий). This is a normal tab,
+  not the side-panel webview; sending a prompt there times out because the
+  Glic chat channel needs the side-panel/webview context. Do not use Glic mode
+  for ask/code.
+- `chrome://glic` in the dedicated 9555 profile still shows
+  "Gemini обновляется…" with profile/sync/identity actions; despite a Chrome
+  sign-in as Paul, the profile is managed (sync disabled) and the Glic host is
+  not usable. The Glic side panel therefore remains unavailable in this
+  dedicated profile.
+- Consequence: the CLI defaults to the normal Gemini web app. Model selection
+  (Auto/Hydrogen/Neon) and ask/code work; reasoning level is a Glic-side-panel
+  feature and is currently unavailable. To port it fully, use the owner's main
+  Chrome profile with CDP (requires restarting that Chrome) or complete the
+  Glic host profile/sync/policy setup.
+- Live code proof: `gemini code --model neon` read `package.json` via the
+  `read_file` tool and answered name/version. 241 tests pass.
+- CLI guards: `--glic` is accepted only by `gemini models` (diagnostic menu);
+  `gemini ask/code --glic` and `--reasoning`/`--reasoning-level` are rejected
+  before opening a browser or prompt, with an explanation of the Glic
+  limitation.

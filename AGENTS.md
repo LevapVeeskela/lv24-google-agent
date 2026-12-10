@@ -35,8 +35,10 @@ node src/cli.mjs gemini models --json
 ```
 
 For `gemini`, run `node src/cli.mjs gemini auth` once, sign in in the opened
-dedicated window, then `gemini models/ask/code`. Never sign in to the AI Mode
-auth profile.
+dedicated window, then `gemini models/ask/code`. `gemini models --glic` is a
+diagnostic menu (Carbon lock + reasoning levels); `gemini ask/code --glic` and
+`--reasoning` are intentionally rejected because the Glic chat channel is not
+usable in the dedicated profile. Never sign in to the AI Mode auth profile.
 
 `ask`/`chat`/`agent` require a valid `.gagent/cookies.json` from
 `node src/cli.mjs auth`; `ask --browser` uses its own Chrome profile.

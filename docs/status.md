@@ -19,9 +19,11 @@ backend is being added in a separate working-tree change.
 | HTTP tests | ✅ 38 tests | cookies, redirects, redaction, entity decoding |
 | CLI tests | ✅ 33 tests | stateful chat, piped EOF, flags, doctor, JSON errors |
 | Session tests | ✅ 17 tests | `folif` turn 1/2, `mstk`, expiry |
-| Full suite | ✅ 213/213 | `npm test` |
-| Gemini Glic backend | ✅ 26 tests | `src/gemini.mjs`; anonymous model list live; signed-in model/reasoning/answer awaits owner login |
-| Gemini CLI integration | ✅ 9 tests | `gemini auth/models/ask/code`; `gemini models --port 9555` live: Auto enabled, H/N/C locked |
+| Full suite | ✅ 241/241 | `npm test` |
+| Gemini Glic backend | ✅ | `src/gemini.mjs`; normal web app ask works with Neon; Glic UI/model/reasoning parsed; Glic chat not usable in a normal tab |
+| Gemini CLI integration | ✅ 20 tests | `gemini auth/models/ask/code`; normal models Auto/Hydrogen/Neon (Carbon locked) |
+| Gemini normal coding | ✅ live | `gemini code --model neon` read `package.json` via `read_file` and answered name/version |
+| Gemini reasoning | ⛔ | Glic side-panel feature; dedicated 9555 profile's Glic host fails (managed profile/sync), reasoning level not usable |
 
 ## Known gaps
 
@@ -29,10 +31,16 @@ backend is being added in a separate working-tree change.
    trailing `/goto?url=` citations and concatenated UI labels are stripped.
    Remaining heuristics are phrase-based boundaries (RU/EN) and source-name
    over/under-cutting.
-2. **Gemini in Chrome (Glic)** backend is implemented (`src/gemini.mjs`, 26
-   tests); CLI integration in progress. Anonymous `listModels` works (Auto
-   only). Signed-in model IDs, reasoning switch, answer DOM and a real
-   `askGemini` need the owner sign-in; a dedicated Chrome window is open.
+2. **Gemini in Chrome (Glic)** normal web app backend works (Auto/Hydrogen/
+   Neon; Carbon locked on Pro) and `gemini code --model neon` passed a live
+   read-file task. The Glic side panel's reasoning level is parsed/reachable
+   with `X-Glic` headers, but its chat channel needs the side-panel webview;
+   the dedicated 9555 profile's `chrome://glic` host fails (managed
+   profile/sync), so reasoning is not usable yet. Options: use the main Chrome
+   profile with CDP (requires restart), or accept normal Neon without reasoning.
+   The default `.gagent/gemini-profile` is unsigned; live tests reused the
+   signed-in 9555 research profile, so either run `gemini auth` once or migrate
+   that profile.
 3. `docs/review.md` reviews baseline `77205b2`; the swarm fixes address the
    three blockers and most P1s, but there is no second full review yet.
 4. The review worktree `tmp/review-baseline` and the debug browser on port 9444

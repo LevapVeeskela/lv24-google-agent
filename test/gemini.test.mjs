@@ -1,13 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_GEMINI_GLIC,
   DEFAULT_GEMINI_PORT,
   GEMINI_APP_URL,
   MODEL_ALIASES,
   MODEL_DISPLAY,
+  REASONING_LEVELS,
+  REASONING_SECTION_MARKERS,
   STABLE_ANSWER_MS,
   GeminiDomError,
   GeminiError,
+  GeminiGlicUnavailableError,
   GeminiLoginRequiredError,
   GeminiModelUnavailableError,
   GeminiReasoningUnavailableError,
@@ -17,19 +21,28 @@ import {
   buildGeminiUrl,
   cleanAnswerText,
   composerSnapshotExpression,
+  configureGlicTarget,
   extractAnswerFromHtml,
+  extractReasoning,
+  extractReasoningLevels,
   extractReasoningState,
   findReasoningLabel,
   geminiPageStateExpression,
   isAnswerComplete,
+  isGlicUnavailableText,
+  listGeminiMenu,
   listModels,
+  listReasoning,
   menuSnapshotExpression,
   menuSnapshotFromHtml,
   modelItemFromText,
   modelKeyFromText,
   modelsFromMenuSnapshot,
   normalizeModel,
+  normalizeReasoningLevel,
   openGemini,
+  parseReasoningOptionText,
+  pickReasoningOption,
   redactGeminiUrl,
   selectModel,
   setReasoning,
@@ -95,6 +108,67 @@ const MENU_HTML = `
     <span>Расширенные способности к размышлениям</span>
     <button role="switch" aria-checked="false" aria-disabled="false"
             class="mat-mdc-slide-toggle"></button>
+  </gem-menu-item>
+`;
+
+const glicMenuHtml = (checkedLevel = 'low') => {
+  const checked = (level) => (level === checkedLevel ? 'true' : 'false');
+  return `
+  <button data-test-id="bard-mode-menu-button"
+          aria-label="Выбор режима, сейчас используется Neon"><span>Neon</span></button>
+
+  <gem-menu-item role="menuitemradio" aria-checked="false" aria-disabled="false"
+                 data-mode-id="8c46e95b1a07cecc">
+    <span>Авто</span><span>Адаптируется к вашим потребностям</span>
+  </gem-menu-item>
+
+  <gem-menu-item role="menuitemradio" aria-checked="false" aria-disabled="false"
+                 data-mode-id="56fdd199312815e2">
+    <span>Повседневные дела</span><span>4 Hydrogen</span>
+  </gem-menu-item>
+
+  <gem-menu-item role="menuitemradio" aria-checked="true" aria-disabled="false"
+                 data-mode-id="e6fa609c3fa255c0">
+    <span>Глубокий анализ</span><span>4 Neon</span>
+  </gem-menu-item>
+
+  <gem-menu-item role="menuitemradio" aria-checked="false" aria-disabled="false"
+                 data-mode-id="upsell_MODE_CATEGORY_ULTRA">
+    <span>Код и сложные задачи</span><span>4 Carbon</span>
+    <mat-icon data-mat-icon-name="lock"></mat-icon>
+  </gem-menu-item>
+
+  <gem-menu-item role="menuitem">
+    <span>Уровень рассуждений</span>
+    <gem-menu-item role="menuitemradio" aria-checked="${checked('low')}" aria-disabled="false">
+      <span>Низкий</span><span>Быстро и эффективно</span>
+    </gem-menu-item>
+    <gem-menu-item role="menuitemradio" aria-checked="${checked('medium')}" aria-disabled="false">
+      <span>Средний</span><span>Умеренный</span>
+    </gem-menu-item>
+    <gem-menu-item role="menuitemradio" aria-checked="${checked('high')}" aria-disabled="false">
+      <span>Высокий</span><span>Глубокий</span>
+    </gem-menu-item>
+  </gem-menu-item>
+`;
+};
+
+const GLIC_MENU_HTML = glicMenuHtml('low');
+
+const NORMAL_MENU_HTML = `
+  <button data-test-id="bard-mode-menu-button"
+          aria-label="Выбор режима, сейчас используется Neon"><span>Neon</span></button>
+  <gem-menu-item role="menuitemradio" aria-checked="false" aria-disabled="false"
+                 data-mode-id="8c46e95b1a07cecc">
+    <span>Авто</span><span>Адаптируется к вашим потребностям</span>
+  </gem-menu-item>
+  <gem-menu-item role="menuitemradio" aria-checked="false" aria-disabled="false"
+                 data-mode-id="56fdd199312815e2">
+    <span>Повседневные дела</span><span>4 Hydrogen</span>
+  </gem-menu-item>
+  <gem-menu-item role="menuitemradio" aria-checked="true" aria-disabled="false"
+                 data-mode-id="e6fa609c3fa255c0">
+    <span>Глубокий анализ</span><span>4 Neon</span>
   </gem-menu-item>
 `;
 
@@ -263,6 +337,8 @@ test('modelsFromMenuSnapshot returns five models and hides sign-in/reasoning row
     model: 'Auto',
     description: 'Адаптируется к вашим потребностям',
     enabled: true,
+    locked: false,
+    upsell: false,
     checked: true,
     modeId: 'cf41b0e0dd7d53e5'
   });
@@ -284,6 +360,397 @@ test('modelsFromMenuSnapshot reflects a signed-in menu', () => {  const models =
     [false, false, false, true, false]
   );
   assert.equal(models[3].modeId, 'mode-neon');
+});
+
+test('Glic menu: four models, locked/upsell Carbon, no reasoning radios', () => {
+  const snapshot = menuSnapshotFromHtml(GLIC_MENU_HTML);
+  const models = modelsFromMenuSnapshot(snapshot);
+  assert.deepEqual(
+    models.map((item) => item.label),
+    ['Авто', 'Повседневные дела', 'Глубокий анализ', 'Код и сложные задачи']
+  );
+  assert.deepEqual(
+    models.map((item) => item.enabled),
+    [true, true, true, false]
+  );
+  assert.deepEqual(
+    models.map((item) => item.checked),
+    [false, false, true, false]
+  );
+  const carbon = models[3];
+  assert.equal(carbon.locked, true);
+  assert.equal(carbon.upsell, true);
+  assert.equal(carbon.modeId, 'upsell_MODE_CATEGORY_ULTRA');
+  assert.ok(!models.some((item) => /Низкий|Средний|Высокий/.test(item.label)));
+});
+
+test('Glic reasoning levels parse labels, descriptions and checked state', () => {
+  const levels = extractReasoningLevels(menuSnapshotFromHtml(GLIC_MENU_HTML));
+  assert.deepEqual(levels, {
+    present: true,
+    level: 'low',
+    options: [
+      { level: 'low', label: 'Низкий', description: 'Быстро и эффективно', checked: true, enabled: true },
+      { level: 'medium', label: 'Средний', description: 'Умеренный', checked: false, enabled: true },
+      { level: 'high', label: 'Высокий', description: 'Глубокий', checked: false, enabled: true }
+    ]
+  });
+  const high = extractReasoningLevels(menuSnapshotFromHtml(glicMenuHtml('high')));
+  assert.equal(high.level, 'high');
+  assert.equal(high.options.find((option) => option.level === 'high').checked, true);
+});
+
+test('extractReasoning prefers Glic levels and falls back to the old switch', () => {
+  const levels = extractReasoning(menuSnapshotFromHtml(GLIC_MENU_HTML));
+  assert.equal(levels.kind, 'levels');
+  assert.equal(levels.level, 'low');
+
+  const switchSnapshot = menuSnapshotFromHtml(MENU_HTML);
+  switchSnapshot.reasoning = {
+    found: true,
+    ariaChecked: 'true',
+    ariaDisabled: 'false',
+    className: 'mat-mdc-slide-toggle-checked',
+    checked: true,
+    text: 'Расширенные способности к размышлениям'
+  };
+  const switched = extractReasoning(switchSnapshot);
+  assert.equal(switched.kind, 'switch');
+  assert.equal(switched.level, 'high');
+  assert.deepEqual(switched.options, []);
+
+  assert.deepEqual(extractReasoning({ items: [], reasoning: { found: false } }), {
+    present: false,
+    level: null,
+    options: [],
+    kind: null,
+    enabled: false,
+    disabled: false,
+    label: ''
+  });
+});
+
+test('reasoning level aliases and boolean mapping', () => {
+  assert.deepEqual(REASONING_LEVELS, ['low', 'medium', 'high']);
+  assert.ok(REASONING_SECTION_MARKERS.includes('уровень рассуждений'));
+  assert.ok(REASONING_SECTION_MARKERS.includes('reasoning level'));
+  assert.equal(normalizeReasoningLevel(true), 'high');
+  assert.equal(normalizeReasoningLevel(false), 'low');
+  assert.equal(normalizeReasoningLevel('medium'), 'medium');
+  assert.equal(normalizeReasoningLevel('Высокий'), 'high');
+  assert.equal(normalizeReasoningLevel('НИЗКИЙ'), 'low');
+  assert.equal(normalizeReasoningLevel('ultra'), null);
+  assert.deepEqual(parseReasoningOptionText('Высокий Глубокий'), {
+    level: 'high',
+    label: 'Высокий',
+    description: 'Глубокий'
+  });
+  assert.deepEqual(parseReasoningOptionText('Low Fast and efficient'), {
+    level: 'low',
+    label: 'Low',
+    description: 'Fast and efficient'
+  });
+  assert.equal(parseReasoningOptionText('4 Hydrogen').level, null);
+});
+
+test('pickReasoningOption selects the requested level', () => {
+  const snapshot = menuSnapshotFromHtml(GLIC_MENU_HTML);
+  assert.equal(pickReasoningOption(snapshot, 'high').level, 'high');
+  assert.equal(pickReasoningOption(snapshot, true).level, 'high');
+  assert.equal(pickReasoningOption(snapshot, false).level, 'low');
+  assert.equal(pickReasoningOption(snapshot, 'medium').label, 'Средний');
+  assert.equal(pickReasoningOption(snapshot, 'ultra'), null);
+  assert.equal(pickReasoningOption({ items: [], reasoning: { found: false } }, 'high'), null);
+});
+
+function fakeCdp(snapshotFn, onLevelClick = () => {}, onSwitchClick = () => {}) {
+  let menuOpen = true;
+  const readSnapshot = () => {
+    const snapshot = snapshotFn();
+    if (!menuOpen) snapshot.items = [];
+    return snapshot;
+  };
+  return {
+    async call(method, params = {}) {
+      if (method === 'Input.dispatchKeyEvent') {
+        if (params.key === 'Escape') menuOpen = false;
+        return {};
+      }
+      if (method !== 'Runtime.evaluate') throw new Error(`unexpected CDP method: ${method}`);
+      const expression = params.expression ?? '';
+      if (expression.includes('/* glic-reasoning-level-click */')) {
+        const level = expression.includes('"high"')
+          ? 'high'
+          : expression.includes('"medium"')
+            ? 'medium'
+            : 'low';
+        onLevelClick(level);
+        return { result: { value: { found: true, text: level } } };
+      }
+      if (expression.includes('/* glic-reasoning-switch-click */')) {
+        onSwitchClick();
+        return { result: { value: { found: true, tag: 'BUTTON' } } };
+      }
+      if (expression.includes('/* glic-expand-reasoning */')) {
+        return { result: { value: { found: false } } };
+      }
+      if (expression.includes('parentLabel') && expression.includes('gem-menu-item')) {
+        return { result: { value: readSnapshot() } };
+      }
+      if (expression.includes('hasChat')) {
+        return {
+          result: {
+            value: {
+              hasChat: true,
+              loginRequired: false,
+              consentRequired: false,
+              url: 'https://gemini.google.com/app?hl=ru'
+            }
+          }
+        };
+      }
+      if (expression.includes('bard-mode-menu-button') && expression.includes('button.click')) {
+        menuOpen = true;
+        return { result: { value: { found: true, text: 'Neon' } } };
+      }
+      throw new Error(`unexpected expression: ${expression.slice(0, 100)}`);
+    }
+  };
+}
+
+test('setReasoning clicks the Glic level and verifies it', async () => {
+  let level = 'low';
+  const cdp = fakeCdp(
+    () => menuSnapshotFromHtml(glicMenuHtml(level)),
+    (next) => {
+      level = next;
+    }
+  );
+  const result = await setReasoning({ cdp, level: 'high' });
+  assert.equal(level, 'high');
+  assert.equal(result.level, 'high');
+  assert.equal(result.enabled, true);
+  assert.equal(result.kind, 'levels');
+  assert.equal(result.changed, true);
+});
+
+test('setReasoning boolean mapping and listReasoning', async () => {
+  let level = 'low';
+  const cdp = fakeCdp(
+    () => menuSnapshotFromHtml(glicMenuHtml(level)),
+    (next) => {
+      level = next;
+    }
+  );
+  const high = await setReasoning({ cdp, enabled: true });
+  assert.equal(high.level, 'high');
+  const listed = await listReasoning({ cdp, glic: true });
+  assert.equal(listed.kind, 'levels');
+  assert.equal(listed.level, 'high');
+  assert.deepEqual(
+    listed.options.map((option) => option.level),
+    ['low', 'medium', 'high']
+  );
+  const off = await setReasoning({ cdp, enabled: false });
+  assert.equal(off.level, 'low');
+  assert.equal(off.enabled, false);
+});
+
+test('setReasoning rejects absent reasoning but low is a no-op', async () => {
+  const cdp = fakeCdp(() =>
+    menuSnapshotFromHtml(`
+      <button data-test-id="bard-mode-menu-button" aria-label="Выбор режима"></button>
+      <gem-menu-item role="menuitemradio" aria-checked="true" aria-disabled="false"
+                     data-mode-id="mode-auto">
+        <span>Авто</span><span>Адаптируется к вашим потребностям</span>
+      </gem-menu-item>`)
+  );
+  await assert.rejects(setReasoning({ cdp, level: 'high' }), /No reasoning level or switch/);
+  const low = await setReasoning({ cdp, level: 'low' });
+  assert.deepEqual(low, {
+    present: false,
+    enabled: false,
+    level: null,
+    changed: false,
+    kind: null
+  });
+});
+
+test('setReasoning falls back to the old binary switch', async () => {
+  let on = false;
+  const switchHtml = `
+    <button data-test-id="bard-mode-menu-button" aria-label="Выбор режима"></button>
+    <gem-menu-item role="menuitemradio" aria-checked="true" aria-disabled="false" data-mode-id="mode-auto">
+      <span>Авто</span><span>Адаптируется к вашим потребностям</span>
+    </gem-menu-item>
+    <gem-menu-item role="menuitemcheckbox">
+      <span>Расширенные способности к размышлениям</span>
+      <button role="switch" aria-checked="false" aria-disabled="false"></button>
+    </gem-menu-item>`;
+  const cdp = fakeCdp(
+    () => {
+      const snapshot = menuSnapshotFromHtml(switchHtml);
+      snapshot.reasoning = {
+        found: true,
+        ariaChecked: on ? 'true' : 'false',
+        ariaDisabled: 'false',
+        className: on ? 'mdc-switch--checked' : 'mdc-switch',
+        checked: on,
+        text: 'Расширенные способности к размышлениям'
+      };
+      return snapshot;
+    },
+    () => {},
+    () => {
+      on = !on;
+    }
+  );
+  const high = await setReasoning({ cdp, enabled: true });
+  assert.equal(on, true);
+  assert.deepEqual(high, {
+    present: true,
+    enabled: true,
+    level: 'high',
+    changed: true,
+    kind: 'switch'
+  });
+  await assert.rejects(setReasoning({ cdp, level: 'medium' }), /binary reasoning switch/);
+  const low = await setReasoning({ cdp, enabled: false });
+  assert.equal(on, false);
+  assert.deepEqual(low, {
+    present: true,
+    enabled: false,
+    level: 'low',
+    changed: true,
+    kind: 'switch'
+  });
+});
+
+test('listGeminiMenu returns models and reasoning in one menu read', async () => {
+  const cdp = fakeCdp(() => menuSnapshotFromHtml(GLIC_MENU_HTML));
+  const menu = await listGeminiMenu({ cdp, glic: true });
+  assert.equal(menu.models.length, 4);
+  assert.equal(menu.models[3].locked, true);
+  assert.equal(menu.reasoning.kind, 'levels');
+  assert.equal(menu.reasoning.level, 'low');
+});
+
+test('Glic defaults to off and its headers/viewport are Glic-only', async () => {
+  assert.equal(DEFAULT_GEMINI_GLIC, false);
+  const calls = [];
+  const makeCdp = () => ({
+    ws: { addEventListener() {}, removeEventListener() {} },
+    call: async (method, params = {}) => {
+      calls.push({ method, params });
+      return {};
+    }
+  });
+  const version = { Browser: 'Chrome/158.0.8127.108' };
+  const url = 'https://gemini.google.com/app?hl=ru';
+
+  const off = await configureGlicTarget(makeCdp(), version, url, { glic: false });
+  assert.equal(off, null);
+  assert.deepEqual(calls, []);
+
+  const cdp = makeCdp();
+  const clear = await configureGlicTarget(cdp, version, url, { glic: true });
+  assert.equal(typeof clear, 'function');
+  assert.deepEqual(
+    calls.map((call) => call.method),
+    ['Emulation.setDeviceMetricsOverride', 'Network.enable', 'Network.setExtraHTTPHeaders']
+  );
+  const headers = calls[2].params.headers;
+  assert.equal(headers['X-Glic'], '1');
+  assert.equal(headers['X-Glic-Chrome-Version'], '158.0.8127.108');
+  assert.equal(headers['X-Glic-Chrome-Channel'], 'stable');
+  clear();
+  assert.equal(calls.at(-1).method, 'Network.setExtraHTTPHeaders');
+  assert.deepEqual(calls.at(-1).params.headers, {});
+});
+
+test('normal mode exposes only Auto/Hydrogen/Neon and no reasoning', async () => {
+  const cdp = fakeCdp(() => menuSnapshotFromHtml(NORMAL_MENU_HTML));
+  const models = await listModels({ cdp, glic: false });
+  assert.deepEqual(
+    models.map((model) => model.label),
+    ['Авто', 'Повседневные дела', 'Глубокий анализ']
+  );
+  assert.ok(models.every((model) => model.locked === false && model.upsell === false));
+
+  const reasoning = await listReasoning({ cdp, glic: false });
+  assert.deepEqual(reasoning, {
+    present: false,
+    level: null,
+    options: [],
+    kind: null,
+    enabled: false,
+    disabled: false,
+    label: ''
+  });
+
+  const menu = await listGeminiMenu({ cdp, glic: false });
+  assert.equal(menu.models.length, 3);
+  assert.equal(menu.reasoning.present, false);
+});
+
+test('normal listModels filters locked/upsell Glic rows out', async () => {
+  const cdp = fakeCdp(() => menuSnapshotFromHtml(GLIC_MENU_HTML));
+  const models = await listModels({ cdp, glic: false });
+  assert.deepEqual(
+    models.map((model) => model.label),
+    ['Авто', 'Повседневные дела', 'Глубокий анализ']
+  );
+  assert.ok(models.every((model) => model.enabled === true));
+
+  const menu = await listGeminiMenu({ cdp, glic: false });
+  assert.equal(menu.models.length, 3);
+  assert.equal(menu.reasoning.present, false);
+});
+
+test('Glic diagnostics expose Carbon lock/upsell and reasoning levels', async () => {
+  const cdp = fakeCdp(() => menuSnapshotFromHtml(GLIC_MENU_HTML));
+  const models = await listModels({ cdp, glic: true });
+  assert.equal(models.length, 4);
+  assert.equal(models[3].locked, true);
+  assert.equal(models[3].upsell, true);
+
+  const reasoning = await listReasoning({ cdp, glic: true });
+  assert.equal(reasoning.present, true);
+  assert.equal(reasoning.kind, 'levels');
+  assert.deepEqual(
+    reasoning.options.map((option) => option.level),
+    ['low', 'medium', 'high']
+  );
+
+  const menu = await listGeminiMenu({ cdp, glic: true });
+  assert.equal(menu.models.length, 4);
+  assert.equal(menu.reasoning.level, 'low');
+});
+
+test('isGlicUnavailableText detects the Glic chat error card', () => {
+  assert.equal(
+    isGlicUnavailableText('###### Ответ Gemini\n\nНе удалось подключиться к Gemini.'),
+    true
+  );
+  assert.equal(isGlicUnavailableText('Gemini обновляется…'), true);
+  assert.equal(isGlicUnavailableText("Couldn't connect to Gemini"), true);
+  assert.equal(isGlicUnavailableText('работает'), false);
+  assert.equal(isGlicUnavailableText(''), false);
+});
+
+test('askGemini normal mode rejects reasoning before touching CDP', async () => {
+  await assert.rejects(
+    askGemini('вопрос', { reasoning: true }),
+    (error) => error instanceof GeminiReasoningUnavailableError && /Glic mode/.test(error.message)
+  );
+  await assert.rejects(
+    askGemini('вопрос', { glic: false, reasoningLevel: 'high' }),
+    (error) => error instanceof GeminiReasoningUnavailableError
+  );
+  await assert.rejects(
+    askGemini('вопрос', { glic: false, reasoningLevel: 'low' }),
+    /requires a CDP session/
+  );
 });
 
 test('extractReasoningState parses aria and class state without guessing', () => {
@@ -427,6 +894,16 @@ test('code-block labels are removed without cutting the rest of the answer', () 
   assert.ok(!answer.includes('может ошибаться'));
 });
 
+test('Glic answer header is stripped from the extracted answer', () => {
+  const html = `
+    <model-response><message-content>
+      <h6>Ответ Gemini</h6>
+      <p>Привет</p>
+    </message-content></model-response>`;
+  assert.equal(extractAnswerFromHtml(html), 'Привет');
+  assert.equal(cleanAnswerText('###### Ответ Gemini\n\nПривет'), 'Привет');
+});
+
 test('extractAnswerFromHtml handles empty and UI-only input', () => {
   assert.equal(extractAnswerFromHtml(''), '');
   assert.equal(extractAnswerFromHtml('   '), '');
@@ -477,6 +954,7 @@ test('typed errors carry codes and sanitized details', () => {
   const cases = [
     [new GeminiModelUnavailableError('boom', details), 'model-unavailable'],
     [new GeminiReasoningUnavailableError('boom', details), 'reasoning-unavailable'],
+    [new GeminiGlicUnavailableError('boom', details), 'glic-unavailable'],
     [new GeminiLoginRequiredError('boom', details), 'login-required'],
     [new GeminiTimeoutError('boom', details), 'timeout'],
     [new GeminiDomError('model-menu', 'boom', details), 'model-menu']

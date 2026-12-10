@@ -27,6 +27,7 @@ import { redactUrl } from './http.mjs';
 export const GEMINI_APP_URL = 'https://gemini.google.com/app';
 export const DEFAULT_GEMINI_PORT = 9666;
 export const DEFAULT_GEMINI_PROFILE_DIR = '.gagent/gemini-profile';
+export const DEFAULT_GEMINI_GLIC = false;
 export const STABLE_ANSWER_MS = 1500;
 
 const GEMINI_HOST = 'gemini.google.com';
@@ -52,6 +53,19 @@ const DEFAULT_CHROME_PATHS = [
   'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe'
 ];
 
+// Glic side-panel opt-in headers. Internal only: never log or return values.
+const DEFAULT_GLIC_CHROME_VERSION = '158.0.8127.108';
+const GLIC_VIEWPORT = Object.freeze({ width: 420, height: 900 });
+
+function glicHeaders(version) {
+  const match = String(version?.Browser ?? '').match(/Chrome\/([\d.]+)/);
+  return {
+    'X-Glic': '1',
+    'X-Glic-Chrome-Version': match ? match[1] : DEFAULT_GLIC_CHROME_VERSION,
+    'X-Glic-Chrome-Channel': 'stable'
+  };
+}
+
 /**
  * Account/login wall markers. These are deliberately narrow: the anonymous
  * Gemini home page says "Чтобы сохранить историю, войдите в аккаунт", which must
@@ -71,6 +85,16 @@ const LOGIN_TEXT_MARKERS = [
 
 const CONSENT_TEXT_MARKERS = ['прежде чем перейти', 'before you continue'];
 
+/** App-level Glic chat failure cards; these mean the Glic webview channel is absent. */
+const GLIC_CHAT_FAILURE_MARKERS = [
+  'не удалось подключиться к gemini',
+  "couldn't connect to gemini",
+  'could not connect to gemini',
+  'failed to connect to gemini',
+  'gemini обновляется',
+  'gemini is updating'
+];
+
 /** Text markers of the reasoning row in the model menu. */
 export const REASONING_MARKERS = Object.freeze([
   'расширенные способности к размышлениям',
@@ -80,6 +104,24 @@ export const REASONING_MARKERS = Object.freeze([
   'extended thinking',
   'extended reasoning'
 ]);
+
+/** Glic reasoning section header; the level radios live under this row. */
+export const REASONING_SECTION_MARKERS = Object.freeze([
+  'уровень рассуждений',
+  'уровень размышлений',
+  'reasoning level',
+  'thinking level',
+  'reasoning effort'
+]);
+
+/** Canonical reasoning levels and their RU/EN labels used by the Glic menu. */
+export const REASONING_LEVELS = Object.freeze(['low', 'medium', 'high']);
+
+export const REASONING_LEVEL_ALIASES = Object.freeze({
+  low: Object.freeze(['low', 'low effort', 'minimal', 'низкий', 'низкая', 'низкое']),
+  medium: Object.freeze(['medium', 'medium effort', 'balanced', 'средний', 'средняя', 'среднее']),
+  high: Object.freeze(['high', 'high effort', 'deep', 'высокий', 'высокая', 'высокое'])
+});
 
 /** Canonical model keys -> accepted aliases (labels, model names, EN/RU UI). */
 export const MODEL_ALIASES = Object.freeze({
@@ -407,6 +449,13 @@ export function redactGeminiUrl(value) {
   return redactUrl(value);
 }
 
+/** True when the page text is the Glic app's "cannot connect" card. */
+export function isGlicUnavailableText(value) {
+  const text = collapseText(value).toLowerCase();
+  if (!text) return false;
+  return GLIC_CHAT_FAILURE_MARKERS.some((marker) => text.includes(marker));
+}
+
 /* -------------------------------------------------------------------------- */
 /* Errors                                                                     */
 /* -------------------------------------------------------------------------- */
@@ -455,6 +504,12 @@ export class GeminiModelUnavailableError extends GeminiError {
 export class GeminiReasoningUnavailableError extends GeminiError {
   constructor(message, details = {}) {
     super('reasoning-unavailable', message, details);
+  }
+}
+
+export class GeminiGlicUnavailableError extends GeminiError {
+  constructor(message, details = {}) {
+    super('glic-unavailable', message, details);
   }
 }
 
@@ -538,6 +593,160 @@ export function extractReasoningState(node = {}) {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Reasoning levels (Glic)                                                    */
+/* -------------------------------------------------------------------------- */
+
+function hasReasoningSectionMarker(value) {
+  const text = collapseText(value).toLowerCase();
+  if (!text) return false;
+  return REASONING_SECTION_MARKERS.some((marker) => text.includes(marker));
+}
+
+/**
+ * Parse a reasoning level row. Live examples:
+ *   "Низкий Быстро и эффективно" -> low / "Низкий" / "Быстро и эффективно"
+ *   "Средний Умеренный"         -> medium / "Средний" / "Умеренный"
+ *   "Высокий Глубокий"          -> high / "Высокий" / "Глубокий"
+ */
+export function parseReasoningOptionText(value) {
+  const text = collapseText(value);
+  if (!text) return { level: null, label: '', description: '' };
+  const lower = text.toLowerCase();
+  for (const level of REASONING_LEVELS) {
+    const aliases = [...REASONING_LEVEL_ALIASES[level]].sort((a, b) => b.length - a.length);
+    for (const alias of aliases) {
+      const needle = alias.toLowerCase();
+      if (
+        lower === needle ||
+        lower.startsWith(`${needle} `) ||
+        lower.startsWith(`${needle}:`) ||
+        lower.startsWith(`${needle},`) ||
+        lower.startsWith(`${needle} \u2014`) ||
+        lower.startsWith(`${needle} -`)
+      ) {
+        return {
+          level,
+          label: text.slice(0, needle.length),
+          description: cleanEdge(text.slice(needle.length))
+        };
+      }
+    }
+  }
+  return { level: null, label: '', description: '' };
+}
+
+/** Best-effort level key at the start of an option row. */
+export function reasoningLevelFromText(value) {
+  return parseReasoningOptionText(value).level;
+}
+
+/**
+ * Normalize a CLI reasoning value: low|medium|high, RU labels and booleans
+ * (true -> high, false -> low). Returns null for an unknown value.
+ */
+export function normalizeReasoningLevel(value) {
+  if (value === true) return 'high';
+  if (value === false) return 'low';
+  if (value == null) return null;
+  const text = collapseText(value).toLowerCase();
+  if (!text) return null;
+  for (const level of REASONING_LEVELS) {
+    const aliases = REASONING_LEVEL_ALIASES[level];
+    if (aliases.some((alias) => text === alias || text.startsWith(`${alias} `))) return level;
+  }
+  return null;
+}
+
+function isReasoningOptionItem(item, parsed) {
+  if (!item || item.role !== 'menuitemradio') return false;
+  const option = parseReasoningOptionText(item.text);
+  if (!option.level) return false;
+  const parentLabel = collapseText(item.parentLabel);
+  if (hasReasoningSectionMarker(parentLabel)) return true;
+  // Flat variant: a level row without a model key and without another section.
+  return !parentLabel && !parsed?.key;
+}
+
+function isReasoningSectionItem(item, parsed) {
+  if (!item || parsed?.key) return false;
+  return item.role === 'menuitem' && hasReasoningSectionMarker(item.text);
+}
+
+/**
+ * Extract the Glic reasoning level radios from a menu snapshot.
+ * Returns { present, level, options } where options are in DOM order and
+ * level is the checked one (null when nothing is checked or the section is absent).
+ */
+export function extractReasoningLevels(snapshot = {}) {
+  const options = [];
+  const indexByLevel = new Map();
+  for (const item of snapshot.items ?? []) {
+    const parsed = modelItemFromText(item.text);
+    if (!isReasoningOptionItem(item, parsed)) continue;
+    const option = parseReasoningOptionText(item.text);
+    if (!option.level) continue;
+    const checked = String(item.ariaChecked ?? '').toLowerCase() === 'true';
+    const locked = item.hasLock === true || item.lock === true;
+    const upsell = /^upsell_/i.test(String(item.modeId ?? ''));
+    const entry = {
+      level: option.level,
+      label: option.label || option.level,
+      description: option.description,
+      checked,
+      enabled:
+        String(item.ariaDisabled ?? '').toLowerCase() !== 'true' && !locked && !upsell
+    };
+    if (!indexByLevel.has(option.level)) {
+      indexByLevel.set(option.level, options.length);
+      options.push(entry);
+    } else if (checked) {
+      options[indexByLevel.get(option.level)] = entry;
+    }
+  }
+  const selected = options.find((option) => option.checked) ?? null;
+  return { present: options.length > 0, level: selected?.level ?? null, options };
+}
+
+function emptyReasoning() {
+  return {
+    present: false,
+    level: null,
+    options: [],
+    kind: null,
+    enabled: false,
+    disabled: false,
+    label: ''
+  };
+}
+
+/**
+ * Combined reasoning view: Glic level radios first, then the older binary
+ * [role="switch"] UI. Missing reasoning is reported as present:false.
+ */
+export function extractReasoning(snapshot = {}) {
+  const levels = extractReasoningLevels(snapshot);
+  if (levels.present) return { ...levels, kind: 'levels' };
+  const state = extractReasoningState(snapshot.reasoning);
+  if (!state.present) return emptyReasoning();
+  return {
+    present: true,
+    level: state.enabled ? 'high' : 'low',
+    options: [],
+    kind: 'switch',
+    enabled: state.enabled,
+    disabled: state.disabled,
+    label: state.label
+  };
+}
+
+/** Pick one reasoning option by level (used by setReasoning and tests). */
+export function pickReasoningOption(snapshot, value) {
+  const level = normalizeReasoningLevel(value);
+  if (!level) return null;
+  return extractReasoningLevels(snapshot).options.find((option) => option.level === level) ?? null;
+}
+
+/* -------------------------------------------------------------------------- */
 /* Page-side expressions (pure string builders, compilable without a browser) */
 /* -------------------------------------------------------------------------- */
 
@@ -582,17 +791,26 @@ export function menuSnapshotExpression() {
     const button = document.querySelector(${JSON.stringify(MODEL_BUTTON_SELECTOR)});
     const items = Array.from(document.querySelectorAll('gem-menu-item'))
       .filter(isVisible)
-      .map((el) => ({
-        text: (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim(),
-        role: el.getAttribute('role') || '',
-        ariaChecked: el.getAttribute('aria-checked'),
-        ariaDisabled: el.getAttribute('aria-disabled'),
-        modeId: el.getAttribute('data-mode-id') || '',
-        testId: el.getAttribute('data-test-id') || '',
-        hasLock: Boolean(el.querySelector(
+      .map((el) => {
+        const modeId = el.getAttribute('data-mode-id') || '';
+        const parent = el.parentElement ? el.parentElement.closest('gem-menu-item') : null;
+        const parentLabel = parent
+          ? collapse(parent.innerText || parent.textContent || '')
+          : '';
+        const lockIcon = Boolean(el.querySelector(
           'mat-icon[data-mat-icon-name="lock"], [data-mat-icon-name="lock"], [aria-label*="Заблок"], [aria-label*="locked" i]'
-        ))
-      }));
+        ));
+        return {
+          text: collapse(el.innerText || el.textContent || ''),
+          role: el.getAttribute('role') || '',
+          ariaChecked: el.getAttribute('aria-checked'),
+          ariaDisabled: el.getAttribute('aria-disabled'),
+          modeId,
+          testId: el.getAttribute('data-test-id') || '',
+          parentLabel,
+          hasLock: lockIcon || /^upsell_/i.test(modeId)
+        };
+      });
     const markers = ${JSON.stringify(REASONING_MARKERS)};
     const contextText = (el) => {
       const own = el.getAttribute('aria-label') || '';
@@ -764,6 +982,7 @@ function menuItemRectExpression(text, modeId = '') {
 
 function clickReasoningExpression() {
   return `(() => {
+    /* glic-reasoning-switch-click */
     ${PAGE_HELPERS}
     const markers = ${JSON.stringify(REASONING_MARKERS)};
     const contextText = (el) => {
@@ -788,6 +1007,54 @@ function clickReasoningExpression() {
       : el.querySelector('button, [role="switch"], .mdc-switch, .mdc-switch__track') || el;
     target.click();
     return { found: true, tag: target.tagName || '' };
+  })()`;
+}
+
+function clickReasoningLevelExpression(level) {
+  const aliases = REASONING_LEVEL_ALIASES[level] || [];
+  return `(() => {
+    /* glic-reasoning-level-click */
+    ${PAGE_HELPERS}
+    const aliases = ${JSON.stringify(aliases)};
+    const markers = ${JSON.stringify(REASONING_SECTION_MARKERS)};
+    const items = Array.from(document.querySelectorAll('gem-menu-item[role="menuitemradio"]')).filter(isVisible);
+    const parentLabel = (el) => {
+      const parent = el.parentElement ? el.parentElement.closest('gem-menu-item') : null;
+      return parent ? collapse(parent.innerText || parent.textContent || '') : '';
+    };
+    const inSection = (el) => {
+      const text = parentLabel(el).toLowerCase();
+      return markers.some((marker) => text.includes(marker));
+    };
+    const matches = (el) => {
+      const text = collapse(el.innerText || el.textContent || '').toLowerCase();
+      return aliases.some((alias) => text === alias || text.startsWith(alias + ' '));
+    };
+    const el = items.find((node) => matches(node) && inSection(node))
+      || items.find((node) => matches(node));
+    if (!el) return { found: false };
+    el.click();
+    return { found: true, text: collapse(el.innerText || el.textContent || '') };
+  })()`;
+}
+
+/**
+ * The Glic reasoning row is collapsed until clicked; this expands it so the
+ * child menuitemradio levels enter the visible DOM.
+ */
+function expandReasoningSectionExpression() {
+  return `(() => {
+    /* glic-expand-reasoning */
+    ${PAGE_HELPERS}
+    const markers = ${JSON.stringify(REASONING_SECTION_MARKERS)};
+    const rows = Array.from(document.querySelectorAll('gem-menu-item[role="menuitem"]')).filter(isVisible);
+    const row = rows.find((el) => {
+      const text = collapse(el.innerText || el.textContent || '').toLowerCase();
+      return markers.some((marker) => text.includes(marker));
+    });
+    if (!row) return { found: false };
+    row.click();
+    return { found: true, text: collapse(row.innerText || row.textContent || '') };
   })()`;
 }
 
@@ -918,15 +1185,24 @@ function reasoningNodeFromHtml(root) {
 export function menuSnapshotFromHtml(html) {
   const root = parse(String(html ?? ''));
   const buttonEl = root.querySelector(MODEL_BUTTON_SELECTOR);
-  const items = root.querySelectorAll('gem-menu-item').map((el) => ({
-    text: htmlTextWithSpaces(el),
-    role: el.getAttribute('role') || '',
-    ariaChecked: el.getAttribute('aria-checked'),
-    ariaDisabled: el.getAttribute('aria-disabled'),
-    modeId: el.getAttribute('data-mode-id') || '',
-    testId: el.getAttribute('data-test-id') || '',
-    hasLock: Boolean(el.querySelector('mat-icon[data-mat-icon-name="lock"], [data-mat-icon-name="lock"]'))
-  }));
+  const items = root.querySelectorAll('gem-menu-item').map((el) => {
+    const modeId = el.getAttribute('data-mode-id') || '';
+    const parent = closestHtmlAncestor(el, ['gem-menu-item']);
+    const parentLabel = parent ? htmlTextWithSpaces(parent) : '';
+    const lockIcon = Boolean(
+      el.querySelector('mat-icon[data-mat-icon-name="lock"], [data-mat-icon-name="lock"]')
+    );
+    return {
+      text: htmlTextWithSpaces(el),
+      role: el.getAttribute('role') || '',
+      ariaChecked: el.getAttribute('aria-checked'),
+      ariaDisabled: el.getAttribute('aria-disabled'),
+      modeId,
+      testId: el.getAttribute('data-test-id') || '',
+      parentLabel,
+      hasLock: lockIcon || /^upsell_/i.test(modeId)
+    };
+  });
   return {
     button: buttonEl
       ? {
@@ -964,16 +1240,23 @@ export function modelsFromMenuSnapshot(snapshot = {}) {
     if (!text) continue;
     const parsed = modelItemFromText(text);
     if (isSignInItem(item, parsed)) continue;
+    if (isReasoningSectionItem(item, parsed)) continue;
+    if (isReasoningOptionItem(item, parsed)) continue;
     if (item.role !== 'menuitemradio' && !parsed.key) continue;
 
+    const modeId = String(item.modeId ?? '');
+    const upsell = /^upsell_/i.test(modeId);
+    const locked = item.hasLock === true || item.lock === true;
     const model = {
       label: parsed.label || text,
       model: parsed.model ?? text,
       description: parsed.description,
       enabled:
-        String(item.ariaDisabled ?? '').toLowerCase() !== 'true' && item.hasLock !== true,
+        String(item.ariaDisabled ?? '').toLowerCase() !== 'true' && !locked && !upsell,
+      locked,
+      upsell,
       checked: String(item.ariaChecked ?? '').toLowerCase() === 'true',
-      modeId: String(item.modeId ?? '')
+      modeId
     };
     const dedupeKey = `${model.label}|${model.model}|${model.modeId}|${model.checked}`;
     if (seen.has(dedupeKey)) continue;
@@ -1308,6 +1591,7 @@ function stripCodeLabels(value) {
 export function cleanAnswerMarkdown(value, { prompt = '' } = {}) {
   let text = tightenMarkdown(String(value ?? ''));
   text = text.replace(/^(?:gemini(?:\s+(?:said|says|ответил|сказал))?\s*:?\s*\n+)/iu, '');
+  text = text.replace(/^#{1,6}[ \t]*(?:Ответ Gemini|Gemini(?:\s+(?:ответ|says|said))?)[ \t]*\n+/iu, '');
   text = stripCodeLabels(text);
   text = stripPromptEcho(text, prompt);
   text = stripAnswerFooter(text);
@@ -1455,6 +1739,13 @@ function loginRequiredError(details = {}) {
   );
 }
 
+function glicUnavailableError(details = {}) {
+  return new GeminiGlicUnavailableError(
+    'Glic chat is not available in this profile/tab. The Glic UI can render model and reasoning menus in a normal tab, but its chat transport needs the Glic webview side panel, which is not usable in this profile. Use the normal Gemini web app (`glic: false`) for chat; keep Glic mode for model/reasoning diagnostics only.',
+    { mode: 'glic', ...details }
+  );
+}
+
 async function ensureChatPage(cdp) {
   const state = await waitForChatPage(cdp, PAGE_TIMEOUT_MS);
   if (state?.loginRequired) {
@@ -1493,6 +1784,7 @@ async function readMenuSnapshot(cdp) {
 async function openModelMenu(cdp) {
   let snapshot = await readMenuSnapshot(cdp);
   let clicked = false;
+  let lastClick = 0;
   if (!Array.isArray(snapshot?.items) || snapshot.items.length === 0) {
     const result = await evaluate(cdp, clickModelButtonExpression());
     if (!result?.found) {
@@ -1503,13 +1795,24 @@ async function openModelMenu(cdp) {
       );
     }
     clicked = true;
+    lastClick = Date.now();
   }
 
   const deadline = Date.now() + MENU_TIMEOUT_MS;
   while (Date.now() < deadline) {
+    await delay(150);
     snapshot = await readMenuSnapshot(cdp);
     if (Array.isArray(snapshot?.items) && snapshot.items.length > 0) return snapshot;
-    await delay(150);
+
+    // The click can be swallowed while the overlay is still closing. Retry
+    // only after a generous wait so a slow-opening menu is not toggled shut.
+    if (Date.now() - lastClick > 1200) {
+      const retry = await evaluate(cdp, clickModelButtonExpression());
+      if (retry?.found) {
+        clicked = true;
+        lastClick = Date.now();
+      }
+    }
   }
 
   if (clicked) {
@@ -1536,12 +1839,49 @@ async function closeModelMenu(cdp) {
     const deadline = Date.now() + MENU_CLOSE_TIMEOUT_MS;
     while (Date.now() < deadline) {
       const snapshot = await readMenuSnapshot(cdp);
-      if (!Array.isArray(snapshot?.items) || snapshot.items.length === 0) return;
+      if (!Array.isArray(snapshot?.items) || snapshot.items.length === 0) {
+        // Let the overlay closing animation finish before the next open.
+        await delay(300);
+        return;
+      }
       await delay(100);
     }
   } catch {
     // Best effort: a menu left open does not invalidate a successful action.
   }
+}
+
+/**
+ * Open the model menu and expand the Glic "Уровень рассуждений" row if the
+ * level radios are not yet visible. The expansion is a UI section row, not a
+ * model selection; it is safe to click only when no level options are present.
+ */
+async function openMenuWithReasoning(cdp) {
+  let snapshot = await openModelMenu(cdp);
+  let levels = extractReasoningLevels(snapshot);
+  if (levels.present) return { snapshot, levels };
+
+  const expanded = await evaluate(cdp, expandReasoningSectionExpression()).catch(() => null);
+  if (!expanded?.found) return { snapshot, levels };
+
+  await delay(400);
+  snapshot = await readMenuSnapshot(cdp);
+  let reopened = false;
+  if (!Array.isArray(snapshot?.items) || snapshot.items.length === 0) {
+    snapshot = await openModelMenu(cdp);
+    reopened = true;
+  }
+  levels = extractReasoningLevels(snapshot);
+
+  if (!levels.present && reopened) {
+    const again = await evaluate(cdp, expandReasoningSectionExpression()).catch(() => null);
+    if (again?.found) {
+      await delay(300);
+      snapshot = await readMenuSnapshot(cdp);
+      levels = extractReasoningLevels(snapshot);
+    }
+  }
+  return { snapshot, levels };
 }
 
 function modelKeyOf(model) {
@@ -1640,6 +1980,83 @@ async function detectEndpoint(endpoint, port) {
   }
 }
 
+/**
+ * Opt the target into the Glic side-panel UI. This must run before
+ * Page.navigate so the initial Gemini document request carries the headers.
+ * The narrow viewport is what makes Google render the side-panel layout.
+ *
+ * Network.setExtraHTTPHeaders is target-wide, so leaving it on would also add
+ * X-Glic to gstatic/clients6 requests and break their CORS preflights. Clear
+ * the headers as soon as the Gemini document request is observed; the document
+ * keeps the Glic variant, subresources stay CORS-clean.
+ * Header values stay internal and never appear in errors or logs.
+ */
+function installGlicHeaderScope(cdp, url) {
+  const origin = new URL(url).origin;
+  let disposed = false;
+  let timer = null;
+
+  const clear = () => {
+    if (disposed) return;
+    disposed = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    cdp.ws.removeEventListener('message', onMessage);
+    cdp.call('Network.setExtraHTTPHeaders', { headers: {} }).catch(() => {});
+  };
+
+  const onMessage = (event) => {
+    let message;
+    try {
+      message = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (message.method !== 'Network.requestWillBeSent') return;
+    const params = message.params ?? {};
+    if (params.type !== 'Document') return;
+    const requestUrl = String(params.request?.url ?? '');
+    if (!requestUrl.startsWith(`${origin}/`)) return;
+    clear();
+  };
+
+  cdp.ws.addEventListener('message', onMessage);
+  timer = setTimeout(clear, 1000);
+  if (timer.unref) timer.unref();
+  return clear;
+}
+
+async function prepareGlicTarget(cdp, version, url) {
+  await withTimeout(
+    cdp.call('Emulation.setDeviceMetricsOverride', {
+      width: GLIC_VIEWPORT.width,
+      height: GLIC_VIEWPORT.height,
+      deviceScaleFactor: 1,
+      mobile: false
+    }),
+    EVALUATE_TIMEOUT_MS,
+    'Emulation.setDeviceMetricsOverride timed out'
+  );
+  await withTimeout(cdp.call('Network.enable'), EVALUATE_TIMEOUT_MS, 'Network.enable timed out');
+  await withTimeout(
+    cdp.call('Network.setExtraHTTPHeaders', { headers: glicHeaders(version) }),
+    EVALUATE_TIMEOUT_MS,
+    'Network.setExtraHTTPHeaders timed out'
+  );
+  return installGlicHeaderScope(cdp, url);
+}
+
+/**
+ * Public seam for the mode switch: no CDP calls at all when glic is false.
+ * Tests use a fake CDP to assert the headers/viewport are Glic-only.
+ */
+export async function configureGlicTarget(cdp, version, url, { glic = true } = {}) {
+  if (!glic) return null;
+  return prepareGlicTarget(cdp, version, url);
+}
+
 function waitForExit(child, timeoutMs) {
   if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
   return new Promise((resolve) => {
@@ -1722,13 +2139,14 @@ async function findBlankTarget(port) {
  * started (or the tab it created); `keepOpen` keeps the window for manual sign-in.
  *
  * @returns {Promise<{cdp: CdpClient, targetId: string|null, browserStarted: boolean,
- *   port: number, url: string, status: string, warnings: string[], close: Function}>}
+ *   port: number, url: string, glic: boolean, status: string, warnings: string[], close: Function}>}
  */
 export async function openGemini({
   port = DEFAULT_GEMINI_PORT,
   profileDir = DEFAULT_GEMINI_PROFILE_DIR,
   headless = false,
   keepOpen = false,
+  glic = DEFAULT_GEMINI_GLIC,
   chromePath,
   lang = 'ru'
 } = {}) {
@@ -1748,6 +2166,7 @@ export async function openGemini({
   let target = null;
   let createdTarget = false;
   let executable = null;
+  let clearGlicHeaders = null;
   let closed = false;
   let closePromise = null;
 
@@ -1756,6 +2175,10 @@ export async function openGemini({
     closePromise = (async () => {
       if (closed) return;
       closed = true;
+      if (clearGlicHeaders) {
+        clearGlicHeaders();
+        clearGlicHeaders = null;
+      }
       if (pageCdp) {
         pageCdp.close();
         pageCdp = null;
@@ -1830,19 +2253,19 @@ export async function openGemini({
         target = blank;
         pageCdp = new CdpClient(blank.webSocketDebuggerUrl);
         await withTimeout(pageCdp.ready(), CONNECT_TIMEOUT_MS, 'Timed out connecting to the new tab');
-        await pageCdp.call('Page.navigate', { url: pageUrl });
-        await delay(200);
       }
     }
 
     if (!target) {
       try {
-        target = await createTarget(port, pageUrl);
+        // Open a blank target first so the Glic headers are applied before the
+        // Gemini document request. Navigating in createTarget would be too late.
+        target = await createTarget(port, 'about:blank');
         createdTarget = true;
       } catch (error) {
         throw new GeminiDomError(
           'cdp-unreachable',
-          `Could not open a Gemini tab over CDP: ${error.message}`,
+          `Could not open a blank Chrome tab over CDP: ${error.message}`,
           { port }
         );
       }
@@ -1850,7 +2273,7 @@ export async function openGemini({
     if (!target?.webSocketDebuggerUrl) {
       throw new GeminiDomError(
         'cdp-unreachable',
-        'The new Gemini tab did not return a DevTools WebSocket URL.',
+        'The new Chrome tab did not return a DevTools WebSocket URL.',
         { port }
       );
     }
@@ -1859,6 +2282,14 @@ export async function openGemini({
       pageCdp = new CdpClient(target.webSocketDebuggerUrl);
       await withTimeout(pageCdp.ready(), CONNECT_TIMEOUT_MS, 'Timed out connecting to the Gemini tab');
     }
+
+    // Glic mode is opt-in: only then set the side-panel viewport and X-Glic
+    // headers. Normal mode uses the regular Gemini web app and chat channel.
+    if (glic) {
+      clearGlicHeaders = await configureGlicTarget(pageCdp, version, pageUrl);
+    }
+    await pageCdp.call('Page.navigate', { url: pageUrl });
+    await delay(200);
     await withTimeout(pageCdp.call('Runtime.enable'), EVALUATE_TIMEOUT_MS, 'Runtime.enable timed out');
 
     const state = await waitForChatPage(pageCdp, PAGE_TIMEOUT_MS);
@@ -1892,6 +2323,7 @@ export async function openGemini({
       browserStarted,
       port,
       url: redactGeminiUrl(state?.url ?? pageUrl),
+      glic: Boolean(glic),
       status,
       warnings,
       chromePath: executable,
@@ -1915,12 +2347,15 @@ export async function openGemini({
  * List the model rows in the open picker. Works anonymously: all rows are
  * visible, but only Auto is enabled without a signed-in, entitled account.
  */
-export async function listModels({ cdp } = {}) {
+export async function listModels({ cdp, glic = DEFAULT_GEMINI_GLIC } = {}) {
   assertCdp(cdp);
   await ensureChatPage(cdp);
-  const snapshot = await openModelMenu(cdp);
+  const snapshot = glic ? (await openMenuWithReasoning(cdp)).snapshot : await openModelMenu(cdp);
   try {
-    return modelsFromMenuSnapshot(snapshot);
+    const models = modelsFromMenuSnapshot(snapshot);
+    // Normal mode is the chat surface: report only usable models. Locked/upsell
+    // rows (e.g. Carbon) are diagnostics, shown in Glic mode.
+    return glic ? models : models.filter((model) => model.enabled);
   } finally {
     await closeModelMenu(cdp);
   }
@@ -2022,81 +2457,249 @@ export async function selectModel({ cdp, model = 'auto' } = {}) {
 /* Reasoning                                                                  */
 /* -------------------------------------------------------------------------- */
 
-async function applyReasoning(cdp, enabled, { required = false } = {}) {
-  const snapshot = await openModelMenu(cdp);
-  let state = extractReasoningState(snapshot.reasoning);
-
-  if (!state.present) {
-    await closeModelMenu(cdp);
-    if (required) {
-      throw new GeminiReasoningUnavailableError(
-        'The reasoning switch is not present in the Gemini model menu. Anonymous and unentitled profiles do not expose it. Sign in to an entitled account, then retry.',
-        { requested: Boolean(enabled) }
-      );
-    }
-    return { present: false, enabled: false, changed: false };
-  }
-
-  if (state.disabled) {
-    await closeModelMenu(cdp);
-    if (required && enabled) {
-      throw new GeminiReasoningUnavailableError(
-        'The reasoning switch is disabled for this profile/model. Pick an entitled model or sign in to an account with Gemini reasoning access.',
-        { requested: Boolean(enabled), current: state.enabled, disabled: true }
-      );
-    }
-    return { present: true, enabled: state.enabled, disabled: true, changed: false };
-  }
-
-  if (state.enabled === Boolean(enabled)) {
-    await closeModelMenu(cdp);
-    return { present: true, enabled: state.enabled, changed: false };
-  }
-
-  const click = await evaluate(cdp, clickReasoningExpression());
-  if (!click?.found) {
-    await closeModelMenu(cdp);
-    throw new GeminiDomError(
-      'reasoning-click',
-      'The reasoning switch disappeared before it could be clicked.',
-      { requested: Boolean(enabled) }
-    );
-  }
-
-  const deadline = Date.now() + VERIFY_TIMEOUT_MS;
-  let current = state;
+async function waitForReasoningLevel(cdp, level, timeoutMs = VERIFY_TIMEOUT_MS) {
+  const deadline = Date.now() + timeoutMs;
+  let reasoning = null;
   while (Date.now() < deadline) {
+    let snapshot = null;
+    try {
+      snapshot = await readMenuSnapshot(cdp);
+    } catch {
+      snapshot = null;
+    }
+    if (snapshot) {
+      reasoning = extractReasoningLevels(snapshot);
+      if (reasoning.present && reasoning.level === level) return { ok: true, reasoning };
+    }
+    if (!reasoning?.present) {
+      const opened = await openMenuWithReasoning(cdp).catch(() => null);
+      if (opened) {
+        reasoning = opened.levels;
+        if (reasoning?.present && reasoning.level === level) return { ok: true, reasoning };
+      }
+    }
     await delay(250);
-    let nextSnapshot = await readMenuSnapshot(cdp);
-    if (!Array.isArray(nextSnapshot?.items) || nextSnapshot.items.length === 0) {
-      // Toggling may close the menu in some builds; reopen once to verify.
-      nextSnapshot = await openModelMenu(cdp);
-    }
-    current = extractReasoningState(nextSnapshot.reasoning);
-    if (current.present && current.enabled === Boolean(enabled) && !current.disabled) {
-      await closeModelMenu(cdp);
-      return { present: true, enabled: current.enabled, changed: true };
-    }
   }
+  return { ok: false, reasoning };
+}
 
-  await closeModelMenu(cdp);
-  throw new GeminiDomError(
-    'reasoning-verify',
-    `Toggled the reasoning switch, but it did not become ${enabled ? 'enabled' : 'disabled'}. The UI may have changed.`,
-    { requested: Boolean(enabled), current: current.enabled }
-  );
+async function waitForReasoningSwitch(cdp, enabled, timeoutMs = VERIFY_TIMEOUT_MS) {
+  const deadline = Date.now() + timeoutMs;
+  let state = null;
+  while (Date.now() < deadline) {
+    let snapshot = null;
+    try {
+      snapshot = await readMenuSnapshot(cdp);
+    } catch {
+      snapshot = null;
+    }
+    if (!snapshot || !Array.isArray(snapshot.items) || snapshot.items.length === 0) {
+      try {
+        snapshot = await openModelMenu(cdp);
+      } catch {
+        snapshot = null;
+      }
+    }
+    if (snapshot) {
+      state = extractReasoningState(snapshot.reasoning);
+      if (state.present && state.enabled === enabled && !state.disabled) {
+        return { ok: true, state };
+      }
+    }
+    await delay(250);
+  }
+  return { ok: false, state };
 }
 
 /**
- * Toggle "Расширенные способности к размышлениям" / "Extended thinking".
- * Throws GeminiReasoningUnavailableError when the switch is absent or disabled;
- * never guesses that reasoning was applied.
+ * Apply a reasoning level. Glic level radios are preferred; the older binary
+ * [role="switch"] UI is kept as a fallback. The result is only returned after
+ * the checked state or switch state was verified.
  */
-export async function setReasoning({ cdp, enabled = true } = {}) {
+async function applyReasoningLevel(cdp, requested, { optional = false } = {}) {
+  const level = normalizeReasoningLevel(requested);
+  if (!level) {
+    throw new GeminiReasoningUnavailableError(
+      `Unknown reasoning level "${String(requested ?? '')}". Available: low, medium, high.`,
+      { requested: String(requested ?? ''), available: [...REASONING_LEVELS] }
+    );
+  }
+
+  const { snapshot, levels } = await openMenuWithReasoning(cdp);
+
+  if (levels.present) {
+    try {
+      const target = levels.options.find((option) => option.level === level);
+      if (!target) {
+        throw new GeminiReasoningUnavailableError(
+          `Reasoning level "${level}" is not offered in this Gemini UI. Available: ${levels.options
+            .map((option) => option.level)
+            .join(', ')}.`,
+          { requested: level, available: levels.options.map((option) => option.level) }
+        );
+      }
+      if (!target.enabled) {
+        throw new GeminiReasoningUnavailableError(
+          `Reasoning level "${target.label}" is disabled in this profile.`,
+          { requested: level, disabled: true }
+        );
+      }
+      if (target.checked) {
+        return {
+          present: true,
+          level,
+          enabled: level !== 'low',
+          changed: false,
+          kind: 'levels',
+          options: levels.options
+        };
+      }
+
+      const click = await evaluate(cdp, clickReasoningLevelExpression(level));
+      if (!click?.found) {
+        throw new GeminiDomError(
+          'reasoning-click',
+          'The reasoning level row disappeared before it could be clicked.',
+          { requested: level }
+        );
+      }
+      const verified = await waitForReasoningLevel(cdp, level);
+      if (!verified.ok) {
+        throw new GeminiDomError(
+          'reasoning-verify',
+          `Clicked the "${target.label}" reasoning level, but the menu did not report it as checked.`,
+          { requested: level, current: verified.reasoning?.level ?? null }
+        );
+      }
+      return {
+        present: true,
+        level,
+        enabled: level !== 'low',
+        changed: true,
+        kind: 'levels',
+        options: verified.reasoning?.options ?? levels.options
+      };
+    } finally {
+      await closeModelMenu(cdp);
+    }
+  }
+
+  // Older binary switch UI.
+  try {
+    const state = extractReasoningState(snapshot.reasoning);
+    if (!state.present) {
+      if (level === 'low' || optional) {
+        return { present: false, level: null, enabled: false, changed: false, kind: null };
+      }
+      throw new GeminiReasoningUnavailableError(
+        'No reasoning level or switch is present in the Gemini model menu. Sign in to an entitled account, then retry.',
+        { requested: level }
+      );
+    }
+    if (level === 'medium') {
+      throw new GeminiReasoningUnavailableError(
+        'This Gemini UI exposes a binary reasoning switch, not levels. Use low or high.',
+        { requested: level, kind: 'switch' }
+      );
+    }
+
+    const desired = level === 'high';
+    if (state.disabled && state.enabled !== desired) {
+      throw new GeminiReasoningUnavailableError(
+        'The reasoning switch is disabled for this profile/model.',
+        { requested: level, disabled: true, current: state.enabled }
+      );
+    }
+    if (state.enabled === desired) {
+      return { present: true, level, enabled: desired, changed: false, kind: 'switch', label: state.label };
+    }
+
+    const click = await evaluate(cdp, clickReasoningExpression());
+    if (!click?.found) {
+      throw new GeminiDomError(
+        'reasoning-click',
+        'The reasoning switch disappeared before it could be clicked.',
+        { requested: level }
+      );
+    }
+    const verified = await waitForReasoningSwitch(cdp, desired);
+    if (!verified.ok) {
+      throw new GeminiDomError(
+        'reasoning-verify',
+        `Toggled the reasoning switch, but it did not become ${desired ? 'enabled' : 'disabled'}. The UI may have changed.`,
+        { requested: level, current: verified.state?.enabled ?? null }
+      );
+    }
+    return {
+      present: true,
+      level,
+      enabled: desired,
+      changed: true,
+      kind: 'switch',
+      label: verified.state?.label ?? state.label
+    };
+  } finally {
+    await closeModelMenu(cdp);
+  }
+}
+
+/**
+ * Set the Glic reasoning level (low|medium|high; booleans true->high,
+ * false->low). Falls back to the older binary switch UI. Throws a typed error
+ * when the level/switch is absent or disabled; never guesses.
+ */
+export async function setReasoning({ cdp, level, enabled } = {}) {
   assertCdp(cdp);
   await ensureChatPage(cdp);
-  const result = await applyReasoning(cdp, Boolean(enabled), { required: true });
-  return { enabled: result.enabled, changed: result.changed };
+  const requested = level !== undefined ? level : enabled !== undefined ? enabled : true;
+  const normalized = normalizeReasoningLevel(requested);
+  if (!normalized) {
+    throw new GeminiReasoningUnavailableError(
+      `Unknown reasoning level "${String(requested ?? '')}". Available: low, medium, high.`,
+      { requested: String(requested ?? ''), available: [...REASONING_LEVELS] }
+    );
+  }
+  const result = await applyReasoningLevel(cdp, normalized);
+  return {
+    present: result.present,
+    enabled: result.enabled,
+    level: result.level,
+    changed: result.changed,
+    kind: result.kind
+  };
+}
+
+/**
+ * List the reasoning control: Glic level radios (low/medium/high) or the older
+ * binary switch, or {present:false} when the profile has no reasoning UI.
+ */
+export async function listReasoning({ cdp, glic = DEFAULT_GEMINI_GLIC } = {}) {
+  assertCdp(cdp);
+  await ensureChatPage(cdp);
+  // Reasoning levels are a Glic-only surface; normal mode reports absent.
+  if (!glic) return emptyReasoning();
+  const { snapshot } = await openMenuWithReasoning(cdp);
+  try {
+    return extractReasoning(snapshot);
+  } finally {
+    await closeModelMenu(cdp);
+  }
+}
+
+/** One menu read for both models and reasoning (avoids two overlay opens). */
+export async function listGeminiMenu({ cdp, glic = DEFAULT_GEMINI_GLIC } = {}) {
+  assertCdp(cdp);
+  await ensureChatPage(cdp);
+  const snapshot = glic ? (await openMenuWithReasoning(cdp)).snapshot : await openModelMenu(cdp);
+  try {
+    const models = modelsFromMenuSnapshot(snapshot);
+    return {
+      models: glic ? models : models.filter((model) => model.enabled),
+      reasoning: glic ? extractReasoning(snapshot) : emptyReasoning()
+    };
+  } finally {
+    await closeModelMenu(cdp);
+  }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2223,7 +2826,8 @@ async function submitPrompt(cdp, { baselineUserQueries }) {
  * once it stops streaming for STABLE_ANSWER_MS. Files are accepted in the
  * signature but not attached yet; the result reports that explicitly.
  *
- * @returns {Promise<{answer: string, model: string, reasoning: boolean, url: string,
+ * @returns {Promise<{answer: string, model: string, modelLabel: string,
+ *   reasoning: boolean, reasoningLevel: 'low'|'medium'|'high'|null, url: string,
  *   elapsedMs: number, via: 'dom', attachments?: object, warnings?: string[]}>}
  */
 export async function askGemini(prompt, options = {}) {
@@ -2231,6 +2835,8 @@ export async function askGemini(prompt, options = {}) {
     cdp,
     model = 'auto',
     reasoning = false,
+    reasoningLevel,
+    glic = DEFAULT_GEMINI_GLIC,
     timeoutMs = 120000,
     filePaths = [],
     lang = 'ru'
@@ -2241,10 +2847,30 @@ export async function askGemini(prompt, options = {}) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new Error(`Invalid timeoutMs: ${timeoutMs}`);
   }
+
+  const explicitLevel =
+    reasoningLevel !== undefined && reasoningLevel !== null && reasoningLevel !== ''
+      ? reasoningLevel
+      : null;
+  const requestedLevel = normalizeReasoningLevel(explicitLevel !== null ? explicitLevel : Boolean(reasoning));
+  if (!requestedLevel) {
+    throw new GeminiReasoningUnavailableError(
+      `Unknown reasoning level "${String(explicitLevel ?? reasoning ?? '')}". Available: low, medium, high.`,
+      { requested: String(explicitLevel ?? reasoning ?? ''), available: [...REASONING_LEVELS] }
+    );
+  }
+
+  // Reasoning is a Glic-only surface; the normal web app has no level control.
+  if (!glic && requestedLevel !== 'low') {
+    throw new GeminiReasoningUnavailableError(
+      'Reasoning levels require Glic mode (`glic: true`). This profile cannot use the Glic side panel, so use the normal Gemini web app without reasoning.',
+      { requested: requestedLevel, glic: false }
+    );
+  }
+
   assertCdp(cdp);
 
   const started = Date.now();
-  const requestedReasoning = Boolean(reasoning);
   const files = Array.isArray(filePaths) ? filePaths.filter((item) => typeof item === 'string' && item.trim()) : [];
   const warnings = [];
   if (files.length) {
@@ -2254,12 +2880,10 @@ export async function askGemini(prompt, options = {}) {
   await ensureGeminiPage(cdp, { lang });
 
   const selection = await selectModel({ cdp, model });
-  const reasoningResult = requestedReasoning
-    ? await applyReasoning(cdp, true, { required: true })
-    : await applyReasoning(cdp, false, { required: false });
-  if (!requestedReasoning && reasoningResult.present && reasoningResult.enabled) {
-    warnings.push('Reasoning is on for this model and could not be switched off.');
-  }
+  const reasoningResult = glic
+    ? await applyReasoningLevel(cdp, requestedLevel)
+    : { present: false, level: null, enabled: false, changed: false, kind: null };
+  const effectiveLevel = reasoningResult.present ? reasoningResult.level : null;
 
   const baselineUserQueries = await readUserQueries(cdp);
   await waitForAnswerIdle(cdp);
@@ -2295,6 +2919,9 @@ export async function askGemini(prompt, options = {}) {
     }
     lastSnapshot = snapshot;
     if (snapshot.loginRequired) throw loginRequiredError({ stage: 'answer', url: snapshot.url });
+    if (glic && isGlicUnavailableText(snapshot.text)) {
+      throw glicUnavailableError({ stage: 'chat', sawResponse: seenNew });
+    }
 
     if (!seenNew) {
       const count = Number(snapshot.count ?? 0);
@@ -2325,6 +2952,14 @@ export async function askGemini(prompt, options = {}) {
   }
 
   if (!complete) {
+    if (glic && !seenNew) {
+      throw glicUnavailableError({
+        stage: 'timeout',
+        timeoutMs,
+        elapsedMs: Date.now() - started,
+        sawResponse: false
+      });
+    }
     throw new GeminiTimeoutError(
       `Gemini did not finish an answer within ${timeoutMs} ms.`,
       {
@@ -2364,12 +2999,17 @@ export async function askGemini(prompt, options = {}) {
       { url: finalSnapshot.url }
     );
   }
+  if (glic && isGlicUnavailableText(answer)) {
+    throw glicUnavailableError({ stage: 'chat', sawResponse: true });
+  }
 
   return {
     answer,
     model: selection.selected,
     modelLabel: MODEL_DISPLAY[selection.selected] ?? selection.selected,
-    reasoning: Boolean(reasoningResult.enabled),
+    glic: Boolean(glic),
+    reasoning: Boolean(effectiveLevel && effectiveLevel !== 'low'),
+    reasoningLevel: effectiveLevel,
     url: redactGeminiUrl(finalSnapshot.url),
     elapsedMs: Date.now() - started,
     via: 'dom',

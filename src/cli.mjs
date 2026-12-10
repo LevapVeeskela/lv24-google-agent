@@ -13,12 +13,13 @@ import {
   DEFAULT_GEMINI_PORT,
   GeminiDomError,
   GeminiError,
+  GeminiGlicUnavailableError,
   GeminiLoginRequiredError,
   GeminiModelUnavailableError,
   GeminiReasoningUnavailableError,
   GeminiTimeoutError,
   askGemini,
-  listModels,
+  listGeminiMenu,
   normalizeModel,
   openGemini
 } from './gemini.mjs';
@@ -60,9 +61,9 @@ Usage:
   node src/cli.mjs chat [--json] [--cookies FILE] [--lang ru] [--timeout MS]
   node src/cli.mjs agent "задача" [--yes] [--json] [--max-steps 6] [--cookies FILE] [--timeout MS]
   node src/cli.mjs gemini auth [--port 9666]
-  node src/cli.mjs gemini models [--json] [--port 9666]
-  node src/cli.mjs gemini ask "вопрос" [--model auto|flash|hydrogen|neon|carbon] [--reasoning] [--json] [--timeout MS] [--port 9666]
-  node src/cli.mjs gemini code "задача" [--yes] [--model neon] [--reasoning] [--json] [--max-steps 6] [--timeout MS] [--port 9666]
+  node src/cli.mjs gemini models [--glic] [--json] [--port 9666]
+  node src/cli.mjs gemini ask "вопрос" [--model auto|hydrogen|neon] [--json] [--timeout MS] [--port 9666]
+  node src/cli.mjs gemini code "задача" [--yes] [--model neon] [--json] [--max-steps 6] [--timeout MS] [--port 9666]
   node src/cli.mjs doctor [--json] [--live] [--cookies FILE] [--lang ru] [--timeout MS]
   node src/cli.mjs --version
 
@@ -82,6 +83,7 @@ Notes:
   - agent side-effect tools (shell, write_file) require --yes; --max-steps is clamped to ${MIN_MAX_STEPS}..${MAX_MAX_STEPS}.
   - doctor does not contact Google unless --live is passed.
   - gemini uses a dedicated Chrome profile (.gagent/gemini-profile) and never reads or exports cookies.
+  - --glic is diagnostic for 'gemini models' only; reasoning flags are rejected for chat (the dedicated 9555 profile has no Glic host). Normal chat models: Auto/Hydrogen/Neon.
   - auth --headless is experimental and usually blocked by Google (see README); the visible window is the supported path.
   - This is an unofficial client. Automated Google access can hit CAPTCHA/ToS limits.
 `;
@@ -97,6 +99,7 @@ const BOOLEAN_FLAGS = new Map([
   ['--help', 'help'],
   ['-h', 'help'],
   ['--browser', 'browser'],
+  ['--glic', 'glic'],
   ['--reasoning', 'reasoning']
 ]);
 
@@ -153,7 +156,11 @@ function parseFlags(argv) {
         i += 1;
         break;
       case '--model':
-        flags.model = readValue(argv, i, '--model', '--model auto|flash|hydrogen|neon|carbon');
+        flags.model = readValue(argv, i, '--model', '--model auto|hydrogen|neon');
+        i += 1;
+        break;
+      case '--reasoning-level':
+        flags.reasoningLevel = readValue(argv, i, '--reasoning-level', '--reasoning-level low|medium|high');
         i += 1;
         break;
       case '--lang':
@@ -268,6 +275,40 @@ export function resolveGeminiModel(value, fallback = 'auto') {
   return key;
 }
 
+const NORMAL_CHAT_MODELS = Object.freeze(['auto', 'hydrogen', 'neon']);
+const GLIC_CHAT_MESSAGE =
+  'Glic mode is diagnostic only for models/reasoning; the Glic chat channel is unavailable in the dedicated profile. Run without --glic.';
+const REASONING_CHAT_MESSAGE =
+  "Reasoning level is a Glic side-panel feature; the dedicated 9555 profile's Glic host is unavailable. Normal chat supports models Auto/Hydrogen/Neon only.";
+
+/** Normal Gemini web chat supports Auto/Hydrogen/Neon; Glic menu rows are diagnostic. */
+export function resolveNormalChatModel(value, fallback = 'auto') {
+  const key = resolveGeminiModel(value, fallback);
+  if (!NORMAL_CHAT_MODELS.includes(key)) {
+    throw new GeminiModelUnavailableError(
+      `Model "${key}" is not available in normal Gemini chat. Normal chat supports models Auto/Hydrogen/Neon only.`,
+      { requested: key, available: [...NORMAL_CHAT_MODELS] }
+    );
+  }
+  return key;
+}
+
+/** Reject Glic/reasoning diagnostics for chat before any browser/session exists. */
+function assertChatFlags(flags = {}) {
+  if (flags.glic) {
+    throw new UsageError(
+      GLIC_CHAT_MESSAGE,
+      'Run `node src/cli.mjs gemini models --glic --json` for the diagnostic menu.'
+    );
+  }
+  if (flags.reasoning || flags.reasoningLevel !== undefined) {
+    throw new UsageError(
+      REASONING_CHAT_MESSAGE,
+      'Run without --reasoning/--reasoning-level. Use `node src/cli.mjs gemini models` to inspect available chat models.'
+    );
+  }
+}
+
 function wantsJson(argv) {
   for (const token of argv) {
     if (token === '--') return false;
@@ -341,14 +382,19 @@ function browserHints(error) {
 
 function geminiHints(error) {
   if (error instanceof GeminiLoginRequiredError) return [GEMINI_AUTH_HINT];
+  if (error instanceof GeminiGlicUnavailableError) {
+    return [
+      'Glic chat is diagnostic only. Use `node src/cli.mjs gemini models --glic --json` to inspect models/reasoning, and normal `gemini ask`/`gemini code` without --glic for chat.'
+    ];
+  }
   if (error instanceof GeminiModelUnavailableError) {
     return [
-      'Gemini model access depends on the signed-in account. Run `node src/cli.mjs gemini models --json` to see enabled models, or sign in with `node src/cli.mjs gemini auth`.'
+      'Normal chat supports Auto/Hydrogen/Neon only. Run `node src/cli.mjs gemini models --json` for usable models, or `gemini models --glic --json` for diagnostics.'
     ];
   }
   if (error instanceof GeminiReasoningUnavailableError) {
     return [
-      'Reasoning needs an entitled model/account. Sign in with `node src/cli.mjs gemini auth`, or retry without --reasoning.'
+      "Reasoning levels are a Glic side-panel feature; the dedicated 9555 profile's Glic host is unavailable. Run normal chat without --reasoning/--reasoning-level (models Auto/Hydrogen/Neon only)."
     ];
   }
   if (error instanceof GeminiDomError && error.code === 'consent-required') {
@@ -647,8 +693,8 @@ function geminiPort(flags) {
   return flags.port ?? DEFAULT_GEMINI_PORT;
 }
 
-function geminiWarnings(warnings) {
-  for (const warning of warnings ?? []) console.error(`[warn] ${warning}`);
+function geminiWarnings(warnings, warn = (line) => console.error(line)) {
+  for (const warning of warnings ?? []) warn(`[warn] ${warning}`);
 }
 
 function assertGeminiUsable(session) {
@@ -695,11 +741,58 @@ function formatModelsTable(models) {
   return [format(header), separator, ...rows.map(format)].join('\n');
 }
 
-async function runGeminiAuth(flags) {
-  const session = await openGemini({
+function formatReasoning(reasoning) {
+  if (!reasoning?.present) return 'Reasoning levels: not present in this profile.';
+  if (Array.isArray(reasoning.options) && reasoning.options.length) {
+    const lines = reasoning.options.map((option) => {
+      const marks = [option.checked ? 'selected' : null, option.enabled === false ? 'locked' : null]
+        .filter(Boolean)
+        .join(', ');
+      const name =
+        option.label && String(option.label).toLowerCase() !== option.level
+          ? `${option.level} (${option.label})`
+          : option.level;
+      return `  ${name}${marks ? ` [${marks}]` : ''}${option.description ? ` — ${option.description}` : ''}`;
+    });
+    return [`Reasoning levels (${reasoning.level ?? 'none'} selected):`, ...lines].join('\n');
+  }
+  return `Reasoning: ${reasoning.enabled ? 'on' : 'off'}${reasoning.disabled ? ' (disabled)' : ''}`;
+}
+
+function geminiAskPayload(result, status) {
+  const payload = {
+    ok: true,
+    action: 'ask',
+    status,
+    answer: result.answer,
+    model: result.model,
+    modelLabel: result.modelLabel,
+    reasoning: Boolean(result.reasoning),
+    reasoningLevel: result.reasoningLevel ?? null,
+    url: result.url,
+    elapsedMs: result.elapsedMs,
+    via: result.via
+  };
+  if (Array.isArray(result.warnings) && result.warnings.length) payload.warnings = result.warnings;
+  if (result.attachments) payload.attachments = result.attachments;
+  return payload;
+}
+
+export async function runGeminiAuth(flags, deps = {}) {
+  if (flags.glic) {
+    throw new UsageError(
+      '--glic is only supported by `gemini models`.',
+      'Run `node src/cli.mjs gemini models --glic --json` for the diagnostic menu.'
+    );
+  }
+  const open = deps.openGemini ?? openGemini;
+  const log = deps.log ?? ((text) => console.log(text));
+  const warn = deps.warn ?? ((text) => console.error(text));
+  const session = await open({
     port: geminiPort(flags),
     keepOpen: true,
-    headless: false
+    headless: false,
+    glic: false
   });
 
   try {
@@ -712,112 +805,142 @@ async function runGeminiAuth(flags) {
     };
 
     if (flags.json) {
-      console.log(JSON.stringify(payload, null, 2));
+      log(JSON.stringify(payload, null, 2));
     } else {
-      console.log(`Gemini window: ${session.url}`);
-      console.log(`Status: ${session.status}`);
-      geminiWarnings(session.warnings);
+      log(`Gemini window: ${session.url}`);
+      log(`Status: ${session.status}`);
+      geminiWarnings(session.warnings, warn);
       if (session.status === 'login-required') {
-        console.log('Sign in to Google in the opened Chrome window. The CLI does not read or export cookies.');
+        log('Sign in to Google in the opened Chrome window. The CLI does not read or export cookies.');
       } else if (session.status === 'consent-required') {
-        console.log('Accept the Google consent/cookie screen in the opened Chrome window, then retry.');
+        log('Accept the Google consent/cookie screen in the opened Chrome window, then retry.');
       } else {
-        console.log('The Gemini window is ready. Sign-in is optional unless you need locked models.');
+        log('The Gemini window is ready. Sign-in is optional unless you need the Glic diagnostic menu.');
       }
-      console.log('The window stays open. Run `node src/cli.mjs gemini models --json` when done.');
+      log('The window stays open. Run `node src/cli.mjs gemini models --json` when done.');
     }
+    return payload;
   } finally {
     // keepOpen leaves the browser/tab alive; close only detaches CDP and releases the handle.
     await session.close();
   }
 }
 
-async function runGeminiModels(flags) {
-  const session = await openGemini({ port: geminiPort(flags), keepOpen: false, headless: false });
+export async function runGeminiModels(flags, deps = {}) {
+  const open = deps.openGemini ?? openGemini;
+  const listMenu = deps.listGeminiMenu ?? listGeminiMenu;
+  const log = deps.log ?? ((text) => console.log(text));
+  const warn = deps.warn ?? ((text) => console.error(text));
+  const glic = Boolean(flags.glic);
+  const session = await open({ port: geminiPort(flags), keepOpen: false, headless: false, glic });
   try {
     assertGeminiUsable(session);
-    const models = await listModels({ cdp: session.cdp });
+    const menu = await listMenu({ cdp: session.cdp, glic });
+    const models = Array.isArray(menu?.models) ? menu.models : [];
+    const reasoning = menu?.reasoning ?? { present: false, level: null, options: [], kind: null };
+
     if (flags.json) {
-      console.log(
+      log(
         JSON.stringify(
-          { ok: true, action: 'models', status: session.status, url: session.url, warnings: session.warnings, models },
+          {
+            ok: true,
+            action: 'models',
+            glic,
+            status: session.status,
+            url: session.url,
+            warnings: session.warnings,
+            models,
+            reasoning
+          },
           null,
           2
         )
       );
     } else {
-      geminiWarnings(session.warnings);
-      console.log(`Gemini models (${session.status}):`);
-      console.log(formatModelsTable(models));
+      geminiWarnings(session.warnings, warn);
+      log(`Gemini models (${glic ? 'Glic diagnostic' : 'normal chat'}, ${session.status}):`);
+      log(formatModelsTable(models));
+      log(formatReasoning(reasoning));
     }
+    return { models, reasoning, glic };
   } finally {
     await session.close();
   }
 }
 
-async function runGeminiAsk(flags, prompt) {
+export async function runGeminiAsk(flags, prompt, deps = {}) {
+  assertChatFlags(flags);
   if (!prompt) {
     throw new UsageError('Prompt is empty. Usage: gagent gemini ask "..."', 'Pass the question after the ask action.');
   }
-  const model = resolveGeminiModel(flags.model, 'auto');
-  const session = await openGemini({ port: geminiPort(flags), keepOpen: false, headless: false });
+  const model = resolveNormalChatModel(flags.model, 'auto');
+  const open = deps.openGemini ?? openGemini;
+  const ask = deps.askGemini ?? askGemini;
+  const log = deps.log ?? ((text) => console.log(text));
+  const warn = deps.warn ?? ((text) => console.error(text));
+  const session = await open({ port: geminiPort(flags), keepOpen: false, headless: false, glic: false });
   try {
     assertGeminiUsable(session);
-    const result = await askGemini(prompt, {
+    const result = await ask(prompt, {
       cdp: session.cdp,
       model,
-      reasoning: Boolean(flags.reasoning),
+      glic: false,
       timeoutMs: flags.timeout ?? 120000
     });
     if (flags.json) {
-      console.log(
-        JSON.stringify({ ok: true, action: 'ask', status: session.status, ...result }, null, 2)
-      );
+      log(JSON.stringify(geminiAskPayload(result, session.status), null, 2));
     } else {
-      geminiWarnings(session.warnings);
-      geminiWarnings(result.warnings);
-      console.log(result.answer);
+      geminiWarnings(session.warnings, warn);
+      geminiWarnings(result.warnings, warn);
+      log(result.answer);
     }
+    return result;
   } finally {
     await session.close();
   }
 }
 
-async function runGeminiCode(flags, task) {
+export async function runGeminiCode(flags, task, deps = {}) {
+  assertChatFlags(flags);
   if (!task) {
     throw new UsageError('Task is empty. Usage: gagent gemini code "..."', 'Pass the task after the code action.');
   }
-  const model = resolveGeminiModel(flags.model, 'neon');
-  const reasoning = Boolean(flags.reasoning);
-  const session = await openGemini({ port: geminiPort(flags), keepOpen: false, headless: false });
+  const model = resolveNormalChatModel(flags.model, 'neon');
+  const open = deps.openGemini ?? openGemini;
+  const ask = deps.askGemini ?? askGemini;
+  const agent = deps.runAgent ?? runAgent;
+  const log = deps.log ?? ((text) => console.log(text));
+  const warn = deps.warn ?? ((text) => console.error(text));
+  const session = await open({ port: geminiPort(flags), keepOpen: false, headless: false, glic: false });
   try {
     assertGeminiUsable(session);
     if (!flags.yes) {
-      console.error('Note: shell/write_file are disabled without --yes. Read-only tools still work.');
+      warn('Note: shell/write_file are disabled without --yes. Read-only tools still work.');
     }
-    const result = await runAgent(task, {
+    const result = await agent(task, {
       askFn: (prompt) =>
-        askGemini(prompt, {
+        ask(prompt, {
           cdp: session.cdp,
           model,
-          reasoning,
+          glic: false,
           timeoutMs: flags.timeout ?? 120000
         }),
       yes: Boolean(flags.yes),
       maxSteps: flags.maxSteps ?? DEFAULT_MAX_STEPS,
       onStep: (step) => {
         if (!flags.json) {
-          console.error(`[${step.step}] ${step.tool} ${JSON.stringify(step.args)}`);
-          console.error(`    -> ${JSON.stringify(step.result).slice(0, 600)}`);
+          warn(`[${step.step}] ${step.tool} ${JSON.stringify(step.args)}`);
+          warn(`    -> ${JSON.stringify(step.result).slice(0, 600)}`);
         }
       }
     });
     if (flags.json) {
-      console.log(JSON.stringify({ ok: !result.failed, action: 'code', model, reasoning, ...result }, null, 2));
+      log(JSON.stringify({ ok: !result.failed, action: 'code', model, ...result }, null, 2));
     } else {
-      console.log(result.final);
+      log(result.final);
     }
     if (result.failed) process.exitCode = 1;
+    return result;
   } finally {
     await session.close();
   }

@@ -134,8 +134,12 @@ node src/cli.mjs gemini code "..." --yes --model neon --reasoning
 ```
 
 It drives the logged-in Gemini web app and reuses the local tool loop; it never
-exports account cookies. Anonymous sessions only enable Auto (verified live:
-Hydrogen/Neon/Carbon locked); Neon requires AI Pro and Carbon requires Ultra.
+exports account cookies. Anonymous sessions only enable Auto; after sign-in the
+normal web app exposes Auto/Hydrogen/Neon (Carbon stays locked without Ultra).
+`gemini code --model neon` is verified live: the model called `read_file` and
+answered. `gemini models --glic` shows the full Glic menu/reasoning levels for
+diagnostics; the Glic chat channel/reasoning is not usable in the dedicated
+profile yet (managed Chrome profile/sync).
 
 ## Project layout
 
