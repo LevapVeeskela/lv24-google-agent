@@ -141,6 +141,26 @@ answered. `gemini models --glic` shows the full Glic menu/reasoning levels for
 diagnostics; the Glic chat channel/reasoning is not usable in the dedicated
 profile yet (managed Chrome profile/sync).
 
+## LV24 Gemini CLI (vendored)
+
+The official open-source Gemini CLI is vendored at `gemini-cli/` (Apache-2.0,
+upstream `35ffa2f5c`, `0.75.0-nightly`). A local Gemini-API gateway
+(`gateway/server.mjs`) feeds it from our signed-in Gemini web backend and
+emulates tool calls, so the official TUI/tools/MCP work again for consumer
+accounts.
+
+```powershell
+node bin\lv24-gemini.mjs -p "List the files in src" --output-format text --approval-mode plan --skip-trust
+```
+
+For remote/web use, the existing Desktop Commander MCP bridge can launch it via
+`start_agent_run(agent: "gemini")` after putting `bin\` on the device-agent
+PATH (the `bin\gemini.cmd` shim). It is transport only; the model still comes
+from our Gemini web gateway. Full details:
+[docs/lv24-gemini-cli.md](docs/lv24-gemini-cli.md). Keep the Apache-2.0
+license and `gemini-cli/UPSTREAM.md` attribution; this is an unofficial
+derivative, not affiliated with Google.
+
 ## Project layout
 
 ```

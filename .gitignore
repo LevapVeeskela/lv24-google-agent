@@ -2,6 +2,11 @@ node_modules/
 .gagent/
 tmp/
 coverage/
+gemini-cli/node_modules/
+gemini-cli/bundle/
+gemini-cli/**/dist/
+gemini-cli/.gemini/tmp/
+gemini-cli/coverage/
 *.log
 *.har
 *.bak

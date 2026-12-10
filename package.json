@@ -5,7 +5,8 @@
   "description": "Browserless CLI client for Google AI Mode (udm=50) with a local computer-tool loop prototype",
   "type": "module",
   "bin": {
-    "gagent": "./src/cli.mjs"
+    "gagent": "./src/cli.mjs",
+    "lv24-gemini": "./bin/lv24-gemini.mjs"
   },
   "scripts": {
     "auth": "node src/cli.mjs auth",
@@ -13,7 +14,12 @@
     "chat": "node src/cli.mjs chat",
     "agent": "node src/cli.mjs agent",
     "doctor": "node src/cli.mjs doctor",
-    "test": "node --test"
+    "gemini-cli:install": "npm --prefix gemini-cli ci --no-audit --no-fund",
+    "gemini-cli:build": "npm --prefix gemini-cli run build",
+    "gemini-cli:start": "node gemini-cli/bundle/gemini.js",
+    "gemini-cli:test": "npm --prefix gemini-cli test",
+    "lv24-gemini": "node bin/lv24-gemini.mjs",
+    "test": "node --test \"test/*.test.mjs\""
   },
   "engines": {
     "node": ">=22"
