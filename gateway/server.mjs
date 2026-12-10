@@ -670,6 +670,20 @@ async function handleGenerate(body, { requestBytes = 0 } = {}) {
 // HTTP server
 // ---------------------------------------------------------------------------
 
+/** Static model catalogue; `servedModel` lets a launcher verify the live gateway. */
+export function modelsPayload(model = MODEL) {
+  return {
+    servedModel: model,
+    models: [
+      {
+        name: 'models/gemini-2.5-pro',
+        displayName: 'LV24 Gemini Web',
+        supportedGenerationMethods: ['generateContent', 'streamGenerateContent', 'countTokens']
+      }
+    ]
+  };
+}
+
 function sendApiResult(res, result, stream) {
   const payload = buildApiResponse(result);
   if (stream) {
@@ -700,17 +714,7 @@ export function createGatewayServer() {
 
       if (req.method === 'GET' && /\/models(\?|$)/.test(url)) {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            models: [
-              {
-                name: 'models/gemini-2.5-pro',
-                displayName: 'LV24 Gemini Web',
-                supportedGenerationMethods: ['generateContent', 'streamGenerateContent', 'countTokens']
-              }
-            ]
-          })
-        );
+        res.end(JSON.stringify(modelsPayload()));
         return;
       }
       if (/countTokens/i.test(url)) {
@@ -734,6 +738,10 @@ export function createGatewayServer() {
 
 export function startServer({ port = PORT, host = '127.0.0.1' } = {}) {
   const server = createGatewayServer();
+  server.on('error', (error) => {
+    console.error(`gateway listen error: ${error.code ?? error.message}`);
+    process.exit(1);
+  });
   server.listen(port, host, () => {
     console.log(`lv24-gemini gateway listening on http://${host}:${port} model=${MODEL}`);
   });

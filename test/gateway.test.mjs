@@ -1,16 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import {
   GEMINI_APP_URL,
   buildApiResponse,
   buildPrompt,
+  createGatewayServer,
   formatSse,
   jsonForSchema,
+  modelsPayload,
   parseModelAnswers,
   planPrompt,
   resetChat,
   serializeTools,
   serializeTranscript,
+  startServer,
   systemText,
   transcriptRecords
 } from '../gateway/server.mjs';
@@ -362,4 +366,63 @@ test('resetChat resolves without throwing when the composer never appears', asyn
   const outcome = await resetChat(session, { timeoutMs: 0 });
   assert.equal(outcome.reset, false);
   assert.equal(outcome.reason, 'composer-not-ready');
+});
+
+test('startServer logs a listen error and exits non-zero when the port is taken', async () => {
+  const blocker = http.createServer(() => {});
+  await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
+  const { port } = blocker.address();
+  const originalExit = process.exit;
+  const originalError = console.error;
+  const exits = [];
+  const logs = [];
+  process.exit = (code) => {
+    exits.push(code);
+  };
+  console.error = (line) => logs.push(String(line));
+  try {
+    startServer({ port, host: '127.0.0.1' });
+    for (let i = 0; i < 100 && exits.length === 0; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  } finally {
+    process.exit = originalExit;
+    console.error = originalError;
+    await new Promise((resolve) => blocker.close(resolve));
+  }
+  assert.deepEqual(exits, [1]);
+  assert.ok(logs.some((line) => line.startsWith('gateway listen error: EADDRINUSE')), logs.join('\n'));
+});
+
+test('GET /v1beta/models exposes servedModel and keeps the models array', async () => {
+  const server = createGatewayServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const expectedModel = process.env.LV24_GATEWAY_MODEL || 'neon';
+  try {
+    const payload = await new Promise((resolve, reject) => {
+      http
+        .get(`http://127.0.0.1:${port}/v1beta/models`, (response) => {
+          let text = '';
+          response.setEncoding('utf8');
+          response.on('data', (chunk) => {
+            text += chunk;
+          });
+          response.on('end', () => resolve(JSON.parse(text)));
+        })
+        .on('error', reject);
+    });
+    assert.equal(payload.servedModel, expectedModel);
+    assert.equal(payload.models.length, 1);
+    assert.equal(payload.models[0].name, 'models/gemini-2.5-pro');
+    assert.equal(payload.models[0].displayName, 'LV24 Gemini Web');
+    assert.deepEqual(payload.models[0].supportedGenerationMethods, [
+      'generateContent',
+      'streamGenerateContent',
+      'countTokens'
+    ]);
+    assert.equal(modelsPayload().servedModel, expectedModel);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

@@ -1,9 +1,9 @@
 # Status — lv24-google-agent
 
 Updated: 2026-12-10  
-Current commit: `608eb65` (hardened AI Mode CLI + stateful chat). The Gemini
-backend, vendored CLI, gateway v2 and LV24 profile are in the working tree
-pending the next commit.
+Current commit: `f1ca5f1` (LV24 agentic profile, gateway v2, swarm). The
+gateway-reuse change in `bin/lv24-gemini.mjs` and the launcher smoke
+(`scripts/launcher-smoke.mjs`, untracked) are still in the working tree.
 
 ## LV24 Gemini CLI (vendored) + agentic profile
 
@@ -24,6 +24,22 @@ profile-owned (removed servers are pruned), and the old 77 KB
 `AGENTS.workspace.md` copy is deleted. `basic-memory` is dropped because the
 installed `bm.exe` fails with `ModuleNotFoundError: annotated_doc`; reinstall it
 before re-adding. `filesystem` is intentionally absent (built-in tools cover it).
+
+### Global commands and gateway sharing
+
+- `lv24-gemini` is installed globally with `npm link`. The global `gemini`
+  shims were repointed to the same launcher on 2026-12-10; the original
+  official 0.72.0 shims are backed up in
+  `C:\0project\lv24-google-agent\backups\global-gemini-shims-2026-12-10`.
+- `gemini --version` prints `0.75.0-nightly.20261208.g47337ee16`. From
+  `C:\0project`, `gemini -p "Say exactly: global-ok"` returned `global-ok`, and
+  a `list_directory` prompt executed the tool and returned the top-level
+  entries.
+- A second launcher probes `127.0.0.1:9778` and reuses a running gateway
+  instead of spawning a conflicting one. The gateway (one Chrome tab) is
+  shared, so model turns queue while the owning launcher runs; exiting it stops
+  the gateway for sibling CLIs, and the next launch spawns a new one. If the
+  port is held by a non-LV24 service, the launcher exits 1 instead of spawning.
 
 ## Test bench
 
@@ -83,10 +99,12 @@ before re-adding. `filesystem` is intentionally absent (built-in tools cover it)
 
 ## Next
 
-- Commit the Gemini backend, vendored CLI, gateway v2, LV24 profile and tests
-  (288 tests).
-- Wire `start_agent_run(agent: gemini)` in Desktop Commander to `lv24-gemini`
-  via the `gemini.cmd` shim (owner web-client test pending).
+- Commit the gateway-reuse change in `bin/lv24-gemini.mjs` and the untracked
+  `scripts/launcher-smoke.mjs` (gateway v2, the LV24 profile and tests are
+  already in `f1ca5f1`).
+- Wire `start_agent_run(agent: gemini)` in Desktop Commander to the global
+  `gemini`, which now resolves to our launcher without a PATH shim; the owner
+  web-client test is still pending.
 - Optional: run a real multi-turn coding task through the swarm; tune the
   gateway budget, MCP allowlists and agent prompts from the logs.
 - Glic reasoning remains the only unimplemented live feature: use the main

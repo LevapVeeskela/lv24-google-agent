@@ -19,6 +19,7 @@
     "gemini-cli:start": "node gemini-cli/bundle/gemini.js",
     "gemini-cli:test": "npm --prefix gemini-cli test",
     "lv24-gemini": "node bin/lv24-gemini.mjs",
+    "smoke:launcher": "node scripts/launcher-smoke.mjs",
     "test": "node --test \"test/*.test.mjs\""
   },
   "engines": {

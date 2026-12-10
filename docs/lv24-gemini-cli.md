@@ -1,6 +1,7 @@
 # lv24-gemini-cli — vendored Gemini CLI + Gemini web backend
 
-Status: working local shell (text + tool calls), remote bridge wiring documented.
+Status: working local shell (text, tool loop, swarm, skills, MCP); global
+`lv24-gemini`/`gemini`; remote bridge wiring documented.
 
 ## What it is
 
@@ -8,14 +9,15 @@ Status: working local shell (text + tool calls), remote bridge wiring documented
   `google-gemini/gemini-cli` (Apache-2.0, upstream commit `35ffa2f5c`,
   `0.75.0-nightly.20261208`). The original TUI, tools, MCP, skills and
   approval system are kept.
-- `gateway/server.mjs` — local Gemini-API-compatible gateway. It receives the
-  CLI's `generateContent` / `streamGenerateContent` requests and calls our
-  signed-in Gemini web app through `src/gemini.mjs` (model Neon by default).
-  It also emulates tool calls: the web model returns JSON
-  `{"tool":"...","args":{...}}`, the gateway converts it into a standard
-  `functionCall`, and the official CLI executes the tool.
-- `bin/lv24-gemini.mjs` — launcher: starts the gateway, isolates
-  `GEMINI_CLI_HOME`, selects GATEWAY auth and spawns the vendored CLI.
+- `gateway/server.mjs` — local Gemini-API-compatible gateway. It forwards the
+  full `systemInstruction`, the ordered transcript (`text`, `functionCall`,
+  `functionResponse`) and every tool schema to our signed-in Gemini web app
+  through `src/gemini.mjs` (model Neon by default), parses one or more JSON
+  tool calls per turn (with an escaping repair), emits them as standard
+  `functionCall` parts, and answers JSON-schema classifier calls locally.
+- `bin/lv24-gemini.mjs` — launcher: syncs the LV24 profile, starts or reuses
+  the gateway, isolates `GEMINI_CLI_HOME`, selects GATEWAY auth and spawns the
+  vendored CLI.
 - `bin/gemini.cmd` — Windows shim for the Desktop Commander bridge.
 
 Why: Google stopped serving consumer Gemini CLI accounts on 2026-06-18.
@@ -24,6 +26,11 @@ Vertex, but a Pro/Ultra account can use this fork through the Gemini web app.
 
 ## Local usage
 
+The launcher is installed globally as `lv24-gemini` (`npm link` in this repo).
+The global `gemini` shims were also repointed to it on 2026-12-10; the original
+official 0.72.0 shims are backed up in
+`C:\0project\lv24-google-agent\backups\global-gemini-shims-2026-12-10`.
+
 ```powershell
 cd C:\0project\lv24-google-agent\main
 
@@ -31,17 +38,32 @@ cd C:\0project\lv24-google-agent\main
 npm run gemini-cli:install
 npm run gemini-cli:build
 
+# interactive TUI from any directory
+lv24-gemini --skip-trust
+
 # headless
-node bin\lv24-gemini.mjs -p "Summarize this repo" --output-format text --approval-mode plan --skip-trust
+lv24-gemini -p "Summarize this repo" --output-format text --approval-mode plan --skip-trust
 
 # stream-json (the bridge format)
-node bin\lv24-gemini.mjs -p "List the files in src" --output-format stream-json --approval-mode plan --skip-trust
+lv24-gemini -p "List the files in src" --output-format stream-json --approval-mode plan --skip-trust
 
-# interactive TUI
+# equivalent explicit launcher
 node bin\lv24-gemini.mjs --skip-trust
 ```
 
-The first request opens the signed-in Chrome profile
+A second launcher reuses an already running gateway on `127.0.0.1:9778` instead
+of spawning a conflicting one; only the launcher that started the gateway stops
+it. Exiting that launcher also stops the gateway for sibling CLIs, and the next
+launch spawns a new one, so the shared queue lasts only while the owning
+launcher runs. If the port is held by a foreign (non-LV24) service, the
+launcher exits 1 instead of spawning; if the port is open but
+`/v1beta/models` does not answer within about a second, it exits 1 with
+`gateway on port <n> is unresponsive; check .gagent/gemini-gateway.log`. The
+gateway-reuse smoke is `npm run smoke:launcher` (a second launcher reuses the
+running gateway and stdout stays clean) or `node scripts/launcher-smoke.mjs
+--race` (two launchers start together; both exit 0 and exactly one gateway
+serves the port). The first
+request opens the signed-in Chrome profile
 `.gagent/gemini-profile` (port 9666). The gateway log is
 `.gagent/gemini-gateway.log`.
 
@@ -60,12 +82,16 @@ The bridge runs the command `gemini` with:
 gemini -p "<prompt>" --output-format stream-json [--approval-mode ...]
 ```
 
-To make that command launch our revived shell instead of the dead consumer
-CLI:
+On this workstation the command already launches our revived shell instead of
+the dead consumer CLI: the global `gemini` on `PATH` points to
+`bin/lv24-gemini.mjs` (`gemini --version` prints
+`0.75.0-nightly.20261208.g47337ee16`), so no extra shim is needed. Only if
+`lv24-device-agent` runs with a different `PATH` (another user, service
+account, container), set it up once:
 
-1. Add `C:\0project\lv24-google-agent\main\bin` to the `PATH` used by
-   `lv24-device-agent` (or copy `bin\gemini.cmd` to a directory already on
-   that PATH), then restart the device agent.
+1. Add `C:\0project\lv24-google-agent\main\bin` to that `PATH` (or copy
+   `bin\gemini.cmd` to a directory already on it), then restart the device
+   agent. Not required on the current workstation.
 2. In the web AI, call the bridge tool:
 
 ```json
