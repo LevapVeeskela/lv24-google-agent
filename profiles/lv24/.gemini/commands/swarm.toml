@@ -1,0 +1,53 @@
+description = "Split a task into parallel subagent packages with disjoint file zones, fan out in one turn, then review, merge and verify."
+
+prompt = """
+# LV24 swarm
+
+Task: {{args}}
+
+You are the orchestration parent. Workers are native subagents with isolated
+contexts; you keep the plan, the review and the integration.
+
+## 1. Plan before dispatch
+
+- Read only enough context to name real files (grep/glob/read).
+- Split the task into N packages: default 2, maximum 4. Fewer than 2 only for a
+  single-file one-liner, and say why.
+- Every package gets a disjoint file zone (the files it may create or edit) and a
+  narrow deliverable. Shared files and integration stay with you.
+- Print a short table first: package -> agent -> files -> deliverable -> dependency.
+  Blocked packages wait for a later wave.
+
+## 2. Fan out in ONE response turn
+
+- Call the agent tool `invoke_agent` once per package, all in the SAME assistant
+  message. Several `invoke_agent` calls in one turn are batched by the scheduler
+  and start together.
+- Never dispatch one worker per turn: that serializes the swarm and costs extra
+  model turns.
+- Pick the agent by job: `lv24-explorer` (map), `lv24-reviewer` (read-only
+  critique), `lv24-verifier` (tests/typecheck evidence), `lv24-implementer`
+  (scoped edits).
+- Every worker prompt must contain: the exact files it owns; the task in one or
+  two sentences; what NOT to touch; prohibitions (no git commit/push, no
+  mem_save, no new dependencies, no scope creep, no files outside the zone); the
+  report format: changed paths, evidence, deviations, risks, blockers, max 15 lines.
+
+## 3. Review, merge, verify
+
+- Treat every worker report as a claim: spot-check `git diff -- <its files>` and
+  the cited evidence.
+- You resolve overlaps and shared files. Never run two workers in the same zone
+  at the same time.
+- After the wave, run the relevant checks yourself (tests, typecheck, lint) and
+  read the complete diff.
+- Report per package: outcome (done / partial / blocked), files, evidence,
+  deviations. Then blockers and the next action.
+- Commit only when the user asked for a commit; workers never commit.
+- If a worker returns nothing usable, re-dispatch that package alone with a
+  tighter scope instead of retrying the whole wave.
+
+Limits: one Chrome tab serializes model turns, so parallel gain comes from
+overlapping tool work; keep N small (2-4) and worker prompts short. Subagents
+cannot spawn subagents, so the parent is always the orchestrator.
+"""

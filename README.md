@@ -157,9 +157,12 @@ For remote/web use, the existing Desktop Commander MCP bridge can launch it via
 `start_agent_run(agent: "gemini")` after putting `bin\` on the device-agent
 PATH (the `bin\gemini.cmd` shim). It is transport only; the model still comes
 from our Gemini web gateway. Full details:
-[docs/lv24-gemini-cli.md](docs/lv24-gemini-cli.md). Keep the Apache-2.0
-license and `gemini-cli/UPSTREAM.md` attribution; this is an unofficial
-derivative, not affiliated with Google.
+[docs/lv24-gemini-cli.md](docs/lv24-gemini-cli.md). The agentic LV24 profile
+(MCP servers, inline workspace-policy digest, subagents, `/swarm`) lives in
+`profiles/lv24/.gemini/` and is synced by the launcher; see
+[the LV24 profile section](docs/lv24-gemini-cli.md#lv24-profile-agentic). Keep
+the Apache-2.0 license and `gemini-cli/UPSTREAM.md` attribution; this is an
+unofficial derivative, not affiliated with Google.
 
 ## Project layout
 

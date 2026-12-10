@@ -18,15 +18,84 @@ if (!fs.existsSync(CLI)) {
   process.exit(1);
 }
 
-fs.mkdirSync(path.join(HOME, '.gemini'), { recursive: true });
-const settingsFile = path.join(HOME, '.gemini', 'settings.json');
-if (!fs.existsSync(settingsFile)) {
-  fs.writeFileSync(
-    settingsFile,
-    JSON.stringify({ security: { auth: { selectedType: 'gateway', useExternal: true } } }, null, 2)
-  );
+const PROFILE = path.join(ROOT, 'profiles', 'lv24', '.gemini');
+const GEMINI_DIR = path.join(HOME, '.gemini');
+const GATEWAY_AUTH = { security: { auth: { selectedType: 'gateway', useExternal: true } } };
+
+fs.mkdirSync(GEMINI_DIR, { recursive: true });
+
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
 }
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// `override` wins; scalars and arrays replace, plain objects merge recursively.
+function mergeSettings(base, override) {
+  if (!isPlainObject(base) || !isPlainObject(override)) return override;
+  const result = { ...base };
+  for (const [key, value] of Object.entries(override)) {
+    result[key] =
+      key in result && isPlainObject(result[key]) && isPlainObject(value)
+        ? mergeSettings(result[key], value)
+        : value;
+  }
+  return result;
+}
+
+function copyFileIfExists(source, destination) {
+  if (!fs.existsSync(source)) return;
+  fs.mkdirSync(path.dirname(destination), { recursive: true });
+  fs.copyFileSync(source, destination);
+}
+
+function copyDirIfExists(source, destination) {
+  if (!fs.existsSync(source)) return;
+  fs.cpSync(source, destination, { recursive: true, force: true });
+}
+
+// Additive, idempotent sync of the repository profile into the isolated HOME.
+// Existing settings win, so gateway auth and local tweaks are never replaced;
+// the profile only contributes its own keys (mcpServers, context, agents).
+function syncProfile() {
+  const settingsFile = path.join(GEMINI_DIR, 'settings.json');
+  const current = readJson(settingsFile);
+  const profile = readJson(path.join(PROFILE, 'settings.json')) || {};
+  const withAuth = mergeSettings(GATEWAY_AUTH, isPlainObject(current) ? current : {});
+  const merged = mergeSettings(profile, withAuth);
+  // MCP servers are profile-owned: a server removed from the canonical profile
+  // must also disappear from the synced HOME, not linger as a stale entry.
+  if (isPlainObject(profile.mcpServers)) merged.mcpServers = profile.mcpServers;
+  const next = `${JSON.stringify(merged, null, 2)}\n`;
+  let previous = '';
+  try {
+    previous = fs.readFileSync(settingsFile, 'utf8');
+  } catch {}
+  if (next !== previous) fs.writeFileSync(settingsFile, next);
+
+  copyFileIfExists(path.join(PROFILE, 'AGENTS.md'), path.join(GEMINI_DIR, 'AGENTS.md'));
+  // Older launchers copied the 77 KB workspace policy here; the profile now
+  // carries a compact digest, so remove the stale copy instead of leaving it
+  // next to AGENTS.md where it can confuse the context loader.
+  const staleWorkspacePolicy = path.join(GEMINI_DIR, 'AGENTS.workspace.md');
+  if (fs.existsSync(staleWorkspacePolicy)) fs.rmSync(staleWorkspacePolicy, { force: true });
+  copyDirIfExists(path.join(PROFILE, 'agents'), path.join(GEMINI_DIR, 'agents'));
+  copyDirIfExists(path.join(PROFILE, 'commands'), path.join(GEMINI_DIR, 'commands'));
+}
+
+syncProfile();
 fs.mkdirSync(path.dirname(LOG), { recursive: true });
+
+if (process.env.LV24_GEMINI_SYNC_ONLY === '1') {
+  console.log(`Profile synced: ${GEMINI_DIR}`);
+  process.exit(0);
+}
 
 function waitForPort(port, timeoutMs = 30000) {
   const started = Date.now();

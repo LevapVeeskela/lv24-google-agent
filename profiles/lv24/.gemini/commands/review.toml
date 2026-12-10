@@ -1,0 +1,34 @@
+description = "Read-only skeptical review of files, a diff or a spec with Blocker/Important/Minor/INFO findings."
+
+prompt = """
+# LV24 review
+
+Review target: {{args}}
+
+Read-only. Do not edit, do not commit, do not run mutating commands. If the
+target is empty, ask for a file list or diff range instead of reviewing the whole
+repository.
+
+## Procedure
+
+1. Pin the scope: files, diff range (`git diff <base>...HEAD -- <paths>`) or spec.
+   Read them plus the contracts they touch: types, callers, tests, config.
+2. Check, in this order: correctness against the stated goal; API and contract
+   compatibility; error and edge paths; scope creep; layer boundaries and project
+   conventions; security (secrets, injection, authz, unsafe shell/network);
+   missing or weak tests; dead code.
+3. Verify every finding against the code first. Cite `path:line` and quote the
+   minimal evidence.
+
+## Output
+
+- Table: severity | location | finding | recommended fix.
+- Severities: Blocker (breaks correctness, data or security), Important (contract,
+  missing edge case, misleading docs), Minor (style, naming, duplication), INFO
+  (context or follow-up).
+- Verdict: approve / approve with fixes / changes required.
+- The first three items to fix, in order.
+
+Say unknown instead of guessing when evidence is missing. Do not propose a
+rewrite when a targeted fix is enough.
+"""
