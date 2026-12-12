@@ -893,6 +893,49 @@ export class GatewayModelError extends Error {
   }
 }
 
+const QUOTA_FALLBACK_CHAINS = Object.freeze({
+  neon: ['hydrogen', 'auto'],
+  hydrogen: ['auto']
+});
+
+/** Opt-in automatic downgrade when the requested web model hits a temporary quota lock. */
+export function isQuotaFallbackEnabled(env = process.env) {
+  const rawVal = String(env?.LV24_GATEWAY_QUOTA_FALLBACK ?? '').trim().toLowerCase();
+  return rawVal === '1' || rawVal === 'true' || rawVal === 'yes' || rawVal === 'on';
+}
+
+export function quotaFallbackChain(alias) {
+  return [...(QUOTA_FALLBACK_CHAINS[String(alias ?? '').toLowerCase()] ?? [])];
+}
+
+export function isQuotaLockedModelError(error) {
+  if (!error || error.code !== 'model-unavailable') return false;
+  const requested = String(error?.details?.requested ?? '').toLowerCase();
+  if (requested === 'carbon') return false;
+  return error?.details?.locked === true || /locked in this profile/i.test(String(error?.message ?? ''));
+}
+
+export async function askWithQuotaFallback(
+  askFn,
+  prompt,
+  { model, quotaFallback = false, onFallback = null, ...rest } = {}
+) {
+  const candidates = [model, ...(quotaFallback ? quotaFallbackChain(model) : [])];
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i];
+    try {
+      const result = await askFn(prompt, { ...rest, model: candidate });
+      return { result, model: candidate, fallbackFrom: i > 0 ? model : null };
+    } catch (error) {
+      if (quotaFallback && i < candidates.length - 1 && isQuotaLockedModelError(error)) {
+        onFallback?.(candidate, candidates[i + 1], error);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
 /** Turn a resolver result into `{ alias, source }` or throw a 400 error. */
 export function modelSelectionOrThrow(selection) {
   if (!selection?.error) return selection;
@@ -1434,14 +1477,23 @@ async function handleGenerate(
   }
 
   let result;
+  let effectiveModel = selection.alias;
+  let fallbackFrom = null;
   try {
-    result = await askGemini(prompt, {
+    const outcome = await askWithQuotaFallback(askGemini, prompt, {
       cdp: session.cdp,
       model: selection.alias,
+      quotaFallback: isQuotaFallbackEnabled(),
+      onFallback: (from, to, err) => {
+        console.error(`gateway quota fallback: ${from} -> ${to} (${err.message})`);
+      },
       glic: false,
       timeoutMs: TIMEOUT_MS,
       withUiLock: (fn) => tabPool.withUiLock(fn)
     });
+    result = outcome.result;
+    effectiveModel = outcome.model;
+    fallbackFrom = outcome.fallbackFrom;
   } catch (error) {
     if (isCdpTransportError(error) || session?.cdp?.isOpen?.() === false) broken = true;
     throw error;
@@ -1462,7 +1514,7 @@ async function handleGenerate(
   const elapsedMs = Date.now() - startedAt;
   console.log(
     `gateway chat=${mode} tab=${slot.id} key=${shortKeyLabel(key)} url=${entryUrl ?? '-'} userQueries=${entryUrl ? userQueries : '-'} ` +
-      `model=${selection.alias} modelSource=${selection.source} bytes=${requestBytes} promptChars=${prompt.length} ` +
+      `model=${effectiveModel}${fallbackFrom ? ` fallbackFrom=${fallbackFrom}` : ''} modelSource=${selection.source} bytes=${requestBytes} promptChars=${prompt.length} ` +
       `resultsTrimmed=${stats?.resultsTrimmed ?? 0} turnsDropped=${stats?.turnsDropped ?? 0} ` +
       `toolsShortened=${stats?.toolsShortened ?? 0} schemasCompacted=${stats?.schemasCompacted ?? 0} overBudget=${Boolean(stats?.overBudget)} ` +
       `calls=${callCount} answerChars=${String(result.answer ?? '').length} ` +

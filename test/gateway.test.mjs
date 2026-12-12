@@ -12,6 +12,7 @@ import {
   OUTPUT_CONTRACT,
   buildApiResponse,
   buildDeltaPrompt,
+  askWithQuotaFallback,
   buildPrompt,
   chatStore,
   chatStoreGet,
@@ -28,6 +29,8 @@ import {
   historyProbeExpression,
   isCdpTransportError,
   isPrefixExtension,
+  isQuotaFallbackEnabled,
+  isQuotaLockedModelError,
   jsonForSchema,
   listStoredSessions,
   loadChatStore,
@@ -41,6 +44,7 @@ import {
   parseModelAnswers,
   planDeltaPrompt,
   planPrompt,
+  quotaFallbackChain,
   rdcDeviceFromHeaders,
   readUserQueryCount,
   requestedModelFromUrl,
@@ -1402,3 +1406,44 @@ test('TabPool.acquire supports timeoutMs and AbortSignal cleanup and swallows as
   assert.equal(pool.stats().active, 0);
   await pool.closeAll();
 });
+
+test('quota fallback chain downgrades locked neon/hydrogen only when opted in, never carbon', async () => {
+  assert.equal(isQuotaFallbackEnabled({}), false);
+  assert.equal(isQuotaFallbackEnabled({ LV24_GATEWAY_QUOTA_FALLBACK: '1' }), true);
+  assert.deepEqual(quotaFallbackChain('neon'), ['hydrogen', 'auto']);
+  assert.deepEqual(quotaFallbackChain('hydrogen'), ['auto']);
+  assert.deepEqual(quotaFallbackChain('carbon'), []);
+
+  const lockedNeon = Object.assign(new Error('Model "Глубокий анализ" is locked in this profile.'), {
+    code: 'model-unavailable',
+    details: { requested: 'neon', locked: true }
+  });
+  const lockedCarbon = Object.assign(new Error('Model "Carbon" is locked in this profile.'), {
+    code: 'model-unavailable',
+    details: { requested: 'carbon', locked: true }
+  });
+  assert.equal(isQuotaLockedModelError(lockedNeon), true);
+  assert.equal(isQuotaLockedModelError(lockedCarbon), false);
+
+  const tried = [];
+  const fallbacks = [];
+  const fakeAsk = async (_prompt, { model }) => {
+    tried.push(model);
+    if (model === 'neon') throw lockedNeon;
+    return { answer: 'ok from ' + model };
+  };
+  await assert.rejects(askWithQuotaFallback(fakeAsk, 'hi', { model: 'neon', quotaFallback: false }), /locked/);
+  tried.length = 0;
+
+  const out = await askWithQuotaFallback(fakeAsk, 'hi', {
+    model: 'neon',
+    quotaFallback: true,
+    onFallback: (from, to) => fallbacks.push(`${from}->${to}`)
+  });
+  assert.deepEqual(tried, ['neon', 'hydrogen']);
+  assert.deepEqual(fallbacks, ['neon->hydrogen']);
+  assert.equal(out.model, 'hydrogen');
+  assert.equal(out.fallbackFrom, 'neon');
+  assert.equal(out.result.answer, 'ok from hydrogen');
+});
+
