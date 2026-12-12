@@ -143,7 +143,7 @@ profile yet (managed Chrome profile/sync).
 
 ## LV24 Gemini CLI (vendored)
 
-The official open-source Gemini CLI is vendored at `gemini-cli/` (Apache-2.0,
+The official open-source Gemini CLI is pinned as a git submodule at `gemini-cli/` (Apache-2.0,
 upstream `35ffa2f5c`, `0.75.0-nightly`). A local Gemini-API gateway
 (`gateway/server.mjs`) feeds it from our signed-in Gemini web backend and
 emulates tool calls, so the official TUI/tools/MCP work again for consumer
@@ -175,7 +175,7 @@ from our Gemini web gateway. Full details:
 (MCP servers, inline workspace-policy digest, subagents, `/swarm`) lives in
 `profiles/lv24/.gemini/` and is synced by the launcher; see
 [the LV24 profile section](docs/lv24-gemini-cli.md#lv24-profile-agentic). Keep
-the Apache-2.0 license and `gemini-cli/UPSTREAM.md` attribution; this is an
+the Apache-2.0 license and `docs/GEMINI_CLI_UPSTREAM.md` attribution; this is an
 unofficial derivative, not affiliated with Google.
 
 ## Project layout

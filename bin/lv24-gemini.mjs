@@ -55,7 +55,7 @@ if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
 
 if (!fs.existsSync(CLI)) {
   console.error('Gemini CLI bundle not found.');
-  console.error('Run: npm run gemini-cli:install && npm run gemini-cli:build');
+  console.error('Run: npm run gemini-cli:init && npm run gemini-cli:install && npm run gemini-cli:build');
   process.exit(1);
 }
 

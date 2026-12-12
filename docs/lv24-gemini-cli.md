@@ -1,11 +1,11 @@
-# lv24-gemini-cli — vendored Gemini CLI + Gemini web backend
+# lv24-gemini-cli — Gemini CLI submodule + Gemini web backend
 
 Status: working local shell (text, tool loop, swarm, skills, MCP); global
 `lv24-gemini`/`gemini`; remote bridge wiring documented.
 
 ## What it is
 
-- `gemini-cli/` — vendored copy of the official open-source
+- `gemini-cli/` — git submodule pinned to the official open-source
   `google-gemini/gemini-cli` (Apache-2.0, upstream commit `35ffa2f5c`,
   `0.75.0-nightly.20261208`). The original TUI, tools, MCP, skills and
   approval system are kept.
@@ -329,14 +329,14 @@ they are discovered from the synced HOME as user-scope definitions. Check with
 - Consumer web automation is unofficial; Google ToS, CAPTCHA and rate limits
   apply. Do not send secrets or confidential code.
 - Upstream remains active for enterprise; this vendored copy is pinned. Keep
-  the Apache-2.0 license and `gemini-cli/UPSTREAM.md` attribution.
+  the Apache-2.0 license and `docs/GEMINI_CLI_UPSTREAM.md` attribution.
 - The bridge's `system:exec` grant is powerful; use `permissionMode: "plan"`
   for reconnaissance and approve edits explicitly.
 
 ## Files
 
 ```
-main/gemini-cli/          vendored official CLI (Apache-2.0)
+main/gemini-cli/          official Gemini CLI git submodule (Apache-2.0)
 main/gateway/server.mjs      Gemini API gateway + /health + chat-store persistence
 main/gateway/tab-pool.mjs    bounded Chrome tab pool (1..4 tabs) for parallel /swarm
 main/bin/lv24-gemini.mjs     local launcher + profile sync + --session/--device

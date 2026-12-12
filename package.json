@@ -2,7 +2,7 @@
   "name": "lv24-google-agent",
   "version": "0.1.0",
   "private": true,
-  "description": "Browserless CLI client for Google AI Mode (udm=50) with a local computer-tool loop prototype",
+  "description": "LV24 Gemini CLI harness & Google AI Mode client: local Gemini web gateway, Chrome TabPool, autonomous /swarm, ops CLI & autopilot",
   "type": "module",
   "bin": {
     "gagent": "./src/cli.mjs",
@@ -14,6 +14,7 @@
     "chat": "node src/cli.mjs chat",
     "agent": "node src/cli.mjs agent",
     "doctor": "node src/cli.mjs doctor",
+    "gemini-cli:init": "git submodule update --init --recursive",
     "gemini-cli:install": "npm --prefix gemini-cli ci --no-audit --no-fund",
     "gemini-cli:build": "npm --prefix gemini-cli run build",
     "gemini-cli:start": "node gemini-cli/bundle/gemini.js",

@@ -3,11 +3,11 @@
 Updated: 2026-12-10  
 Base commit: `28f0ffd` (+ working-tree hardening, autonomous permissions, TabPool, ops CLI and lv24-RDC fallback).
 
-## LV24 Gemini CLI (vendored) + agentic profile
+## LV24 Gemini CLI (submodule) + agentic profile
 
 | Area | Status | Evidence |
 |---|---|---|
-| Vendored CLI | ✅ built | `gemini-cli/` (Apache-2.0, upstream `35ffa2f5c`), unchanged by our profile/gateway changes |
+| Gemini CLI submodule | ✅ built | `gemini-cli/` (Apache-2.0, upstream `35ffa2f5c`), unchanged by our profile/gateway changes |
 | Gateway v2 + TabPool | ✅ verified | fenced `json` output contract, 100K budget on new & `continue` delta turns, local classifier + local utility responses (`session-summary`, `steering-ack`), bounded Chrome TabPool (1..4 tabs, default 3), `GET /health`, `GET/DELETE /sessions`, atomic `.gagent/chat-store.json`, CDP auto-recovery, CDP Focus Emulation (`Emulation.setFocusEmulationEnabled`) for background/locked-screen runs, 4xx non-retryable auth/focus error codes |
 | Model selection | ✅ verified | default `lv24-neon`; `/model` shows only working `lv24-auto`, `lv24-hydrogen`, `lv24-neon`; `flash-lite` maps to `hydrogen`; Carbon/unknown `lv24-*` return HTTP 400 |
 | Autonomous permissions | ✅ verified | launcher defaults to `--approval-mode yolo`, `folderTrust.enabled=false`, all 5 MCP servers trusted, `policies/lv24-autonomous.toml` covers main & swarm subagents (`--approval-mode plan` stays read-only) |
