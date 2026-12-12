@@ -373,6 +373,20 @@ function stopTree(child) {
   }
 }
 
+export function appendBoundedOutput(current, chunk, maxBytes = MAX_OUTPUT_BYTES, tailBytes = 512 * 1024) {
+  const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk ?? '');
+  const next = String(current ?? '') + text;
+  if (Buffer.byteLength(next, 'utf8') <= maxBytes) return next;
+  const keepBytes = Math.min(tailBytes, maxBytes);
+  const buf = Buffer.from(next, 'utf8');
+  let sliced = buf.subarray(Math.max(0, buf.length - keepBytes)).toString('utf8');
+  const newlineIdx = sliced.indexOf('\n');
+  if (newlineIdx >= 0 && newlineIdx < sliced.length - 1) {
+    sliced = sliced.slice(newlineIdx + 1);
+  }
+  return sliced;
+}
+
 function runLive(profileDir) {
   return new Promise((resolve) => {
     const task = buildTask(profileDir);
@@ -435,14 +449,11 @@ function runLive(profileDir) {
       stopTree(child);
     }, LIVE_TIMEOUT_MS);
 
-    const append = (current, chunk) =>
-      current.length >= MAX_OUTPUT_BYTES ? current : current + chunk.toString('utf8');
-
     child.stdout.on('data', (chunk) => {
-      stdout = append(stdout, chunk);
+      stdout = appendBoundedOutput(stdout, chunk);
     });
     child.stderr.on('data', (chunk) => {
-      stderr = append(stderr, chunk);
+      stderr = appendBoundedOutput(stderr, chunk);
     });
     child.on('error', (error) => {
       if (settled) return;

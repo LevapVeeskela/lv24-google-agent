@@ -9,8 +9,10 @@ import {
   isAccountCookieName,
   isGoogleDomain,
   partitionGoogleCookies,
+  waitForChromeEndpoint,
   writeCookieFileAtomically
 } from '../src/auth-chrome.mjs';
+import { appendBoundedOutput, parseNdjson } from '../scripts/swarm-smoke.mjs';
 
 function makeCookie(name, domain = '.google.com', value = 'fake-value') {
   return {
@@ -201,4 +203,60 @@ test('writeCookieFileAtomically writes JSON, replaces it, and leaves no temp fil
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('waitForChromeEndpoint fast-fails when getSpawnError reports an error', async () => {
+  const expected = new Error('spawn ENOENT');
+  let spawnError = null;
+  let polls = 0;
+  const started = Date.now();
+
+  await assert.rejects(
+    () =>
+      waitForChromeEndpoint('http://127.0.0.1:9333/json/version', 20000, {
+        getSpawnError: () => spawnError,
+        poll: async () => {
+          polls += 1;
+          if (polls === 1) spawnError = expected;
+          throw new Error('connection refused');
+        }
+      }),
+    (err) => err === expected
+  );
+
+  assert.equal(polls, 1);
+  assert.ok(Date.now() - started < 1000, 'should fail fast without waiting for full timeout');
+});
+
+test('waitForChromeEndpoint returns endpoint data when poll succeeds before timeout', async () => {
+  let polls = 0;
+  const info = await waitForChromeEndpoint('http://127.0.0.1:9333/json/version', 5000, {
+    getSpawnError: () => null,
+    poll: async () => {
+      polls += 1;
+      if (polls < 2) throw new Error('not ready yet');
+      return { webSocketDebuggerUrl: 'ws://127.0.0.1:9333/devtools/browser/1' };
+    }
+  });
+
+  assert.equal(polls, 2);
+  assert.equal(info.webSocketDebuggerUrl, 'ws://127.0.0.1:9333/devtools/browser/1');
+});
+
+test('appendBoundedOutput preserves trailing NDJSON events when output exceeds maxBytes', () => {
+  const fillerLine = `${JSON.stringify({ type: 'message', content: 'x'.repeat(200) })}\n`;
+  const trailingEvent = { type: 'result', status: 'success', stats: { tool_calls: 2 } };
+  const trailingLine = `${JSON.stringify(trailingEvent)}\n`;
+
+  let out = '';
+  for (let i = 0; i < 20; i += 1) {
+    out = appendBoundedOutput(out, Buffer.from(fillerLine, 'utf8'), 1024, 512);
+  }
+  out = appendBoundedOutput(out, Buffer.from(trailingLine, 'utf8'), 1024, 512);
+
+  assert.ok(Buffer.byteLength(out, 'utf8') <= 1024);
+  assert.ok(Buffer.byteLength(out, 'utf8') <= 512 + Buffer.byteLength(trailingLine, 'utf8'));
+  const { events, invalid } = parseNdjson(out);
+  assert.equal(invalid, 0);
+  assert.deepEqual(events.at(-1), trailingEvent);
 });

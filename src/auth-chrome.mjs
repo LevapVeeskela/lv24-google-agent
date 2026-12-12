@@ -227,6 +227,30 @@ function buildWarnings({ accountCookiesDropped, exportedCookies, pageState }) {
   return warnings;
 }
 
+export async function waitForChromeEndpoint(url, timeoutMs = 20000, { getSpawnError, poll } = {}) {
+  const check = poll ?? ((targetUrl, remainingMs) => waitForHttp(targetUrl, remainingMs));
+  const started = Date.now();
+  while (true) {
+    const spawnError = getSpawnError?.();
+    if (spawnError) throw spawnError;
+    const elapsed = Date.now() - started;
+    if (elapsed >= timeoutMs) {
+      throw new Error(`Timed out waiting for ${url}`);
+    }
+    const sliceMs = Math.min(300, timeoutMs - elapsed);
+    try {
+      return await check(url, sliceMs);
+    } catch {
+      const afterError = getSpawnError?.();
+      if (afterError) throw afterError;
+      if (Date.now() - started >= timeoutMs) {
+        throw new Error(`Timed out waiting for ${url}`);
+      }
+      await delay(Math.min(100, Math.max(0, timeoutMs - (Date.now() - started))));
+    }
+  }
+}
+
 export async function auth({ waitMs = 8000, headless = false, keepOpen = false } = {}) {
   fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
   try {
@@ -236,6 +260,7 @@ export async function auth({ waitMs = 8000, headless = false, keepOpen = false }
   }
 
   let child = null;
+  let spawnError = null;
   let started = false;
   let reused = false;
   let completed = false;
@@ -257,11 +282,13 @@ export async function auth({ waitMs = 8000, headless = false, keepOpen = false }
       ];
       if (headless) args.unshift('--headless=new');
       child = spawn(chromePath(), args, { stdio: 'ignore', detached: keepOpen });
-      child.on('error', () => {
-        // waitForHttp will fail; finally still reaps this exact child.
+      child.on('error', (err) => {
+        spawnError = err;
       });
       started = true;
-      await waitForHttp(`http://127.0.0.1:${PORT}/json/version`, 20000);
+      await waitForChromeEndpoint(`http://127.0.0.1:${PORT}/json/version`, 20000, {
+        getSpawnError: () => spawnError
+      });
     }
 
     try {
