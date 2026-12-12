@@ -144,7 +144,8 @@ test('file tools reject junction/symlink escapes where detectable', async (t) =>
 test('resolveWorkspacePath allows paths inside and rejects outside', async (t) => {
   const { cwd } = makeWorkspace(t);
   const inside = resolveWorkspacePath('sub/../inside.txt', { cwd });
-  assert.equal(path.relative(cwd, inside).replaceAll('\\', '/'), 'inside.txt');
+  const realCwd = fs.realpathSync.native ? fs.realpathSync.native(cwd) : fs.realpathSync(cwd);
+  assert.equal(path.relative(realCwd, inside).replaceAll('\\', '/'), 'inside.txt');
   assert.throws(() => resolveWorkspacePath('../outside.txt', { cwd }), /escapes the workspace jail/);
 });
 
