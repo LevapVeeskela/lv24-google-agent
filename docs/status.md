@@ -1,7 +1,7 @@
 # Status — lv24-google-agent
 
 Updated: 2026-12-12  
-Release: `v0.1.0` (public GitHub repo, `gemini-cli` submodule, GitHub Actions CI, portable `default` profile, TabPool, quota fallback, ops & background autopilot).
+Release: `v0.1.1` (public GitHub repo, `gemini-cli` submodule, GitHub Actions CI, portable `default` profile, TabPool, quota fallback, ops & background autopilot).
 
 ## LV24 Gemini CLI (submodule) + agentic profile
 
