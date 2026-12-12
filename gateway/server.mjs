@@ -19,6 +19,7 @@
  *
  * Everything below the HTTP handlers is pure and exported for tests.
  */
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -32,13 +33,16 @@ import {
   openGemini
 } from '../src/gemini.mjs';
 
-export { GEMINI_APP_URL };
+import { DEFAULT_TAB_POOL_SIZE, MAX_TAB_POOL_SIZE, TabPool, resolveTabPoolSize } from './tab-pool.mjs';
+
+export { DEFAULT_TAB_POOL_SIZE, GEMINI_APP_URL, MAX_TAB_POOL_SIZE, TabPool, resolveTabPoolSize };
 
 const PORT = Number(process.env.LV24_GATEWAY_PORT || 9778);
 const DEFAULT_MODEL = 'neon';
 const MODEL = process.env.LV24_GATEWAY_MODEL || DEFAULT_MODEL;
 const TIMEOUT_MS = Number(process.env.LV24_GATEWAY_TIMEOUT_MS || 180000);
 const SESSION_HEADER = 'x-lv24-session';
+const RDC_DEVICE_HEADER = 'x-lv24-rdc-device';
 const DEFAULT_SESSION_ID = 'default';
 export const CHAT_STORE_LIMIT = 50;
 const HISTORY_TIMEOUT_MS = Number(process.env.LV24_GATEWAY_HISTORY_MS || 30000);
@@ -52,6 +56,7 @@ export const MODEL_CHOICES = Object.freeze(['lv24-auto', 'lv24-hydrogen', 'lv24-
 const WEB_MODEL_KEYS = new Set(['auto', 'hydrogen', 'neon', 'flash']);
 
 export const PROMPT_MAX_CHARS = 100000;
+export const MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024;
 
 /** Request-time default: `LV24_GATEWAY_MAX_CHARS` (positive integer) else the constant. */
 export function defaultPromptLimit() {
@@ -70,31 +75,36 @@ const VALID_JSON_ESCAPES = new Set(['"', '\\', '/', 'b', 'f', 'n', 'r', 't', 'u'
 const JSON_SCHEMA_COMPLEXITY_SCORE = 25;
 const JSON_SCHEMA_COMPLEXITY_REASONING = 'Routine request.';
 
-let sessionPromise = null;
-let queue = Promise.resolve();
+const GATEWAY_STARTED_AT = Date.now();
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const DEFAULT_CHAT_STORE_FILE = path.join(REPO_ROOT, '.gagent', 'chat-store.json');
+
+const CDP_PORT = Number(process.env.LV24_GEMINI_CDP_PORT || 9666);
+const activeRequests = new Map();
+let requestSeq = 0;
+let requestsTotal = 0;
+let chatStoreFilePath = null;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function getSession() {
-  if (!sessionPromise) {
-    sessionPromise = openGemini({ port: 9666, glic: false, keepOpen: true })
-      .then((session) => {
-        if (session.status !== 'ready') throw new Error(`Gemini session status: ${session.status}`);
-        return session;
-      })
-      .catch((error) => {
-        sessionPromise = null;
-        throw error;
-      });
-  }
-  return sessionPromise;
+export function isCdpTransportError(error) {
+  const msg = String(error?.message ?? '');
+  return /CDP (?:connection closed|WebSocket)|WebSocket is not open|Target closed|ECONNREFUSED|socket hang up/i.test(msg);
 }
 
-function enqueue(task) {
-  const run = queue.then(task, task);
-  queue = run.catch(() => {});
-  return run;
+async function openReadySession() {
+  const session = await openGemini({ port: CDP_PORT, glic: false, keepOpen: true });
+  if (session.status !== 'ready') {
+    await session.close?.().catch(() => {});
+    throw new Error(`Gemini session status: ${session.status}`);
+  }
+  return session;
 }
+
+export const tabPool = new TabPool({
+  maxTabs: resolveTabPoolSize(),
+  openSession: openReadySession
+});
 
 // ---------------------------------------------------------------------------
 // Conversation identity, chat store and continuation helpers
@@ -111,20 +121,32 @@ export function sessionIdFromHeaders(headers) {
   return values.length ? values[values.length - 1] : DEFAULT_SESSION_ID;
 }
 
+/** Optional preferred lv24-RDC device from `X-LV24-Rdc-Device`; last comma value wins. */
+export function rdcDeviceFromHeaders(headers) {
+  const raw = headers?.[RDC_DEVICE_HEADER] ?? headers?.['X-LV24-Rdc-Device'];
+  const text = Array.isArray(raw) ? raw.join(',') : typeof raw === 'string' ? raw : '';
+  const values = text
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean);
+  return values.length ? values[values.length - 1] : null;
+}
+
 export function sha1Hex(value) {
   return createHash('sha1').update(String(value ?? ''), 'utf8').digest('hex');
 }
 
-/** First non-empty user text in the ordered transcript. */
+/** All non-empty text parts of the first user message, joined with newlines. */
 export function firstUserText(contents) {
   const list = Array.isArray(contents) ? contents : [];
   for (const content of list) {
     const role = typeof content?.role === 'string' && content.role ? content.role.toLowerCase() : 'user';
     if (role !== 'user') continue;
     const parts = Array.isArray(content?.parts) ? content.parts : [];
-    for (const part of parts) {
-      if (typeof part?.text === 'string' && part.text.trim()) return part.text;
-    }
+    const texts = parts
+      .filter((part) => typeof part?.text === 'string' && part.text.trim())
+      .map((part) => part.text);
+    if (texts.length) return texts.join('\n');
   }
   return '';
 }
@@ -149,6 +171,114 @@ export function conversationKey(body, sessionId = DEFAULT_SESSION_ID) {
 
 /** Process-wide chat store: conversation key -> `{ url, records }`. */
 export const chatStore = new Map();
+
+/** Load persisted chat entries (strictly validated) into a store Map. */
+export function loadChatStore(filePath, store = chatStore, limit = CHAT_STORE_LIMIT) {
+  if (!filePath) return 0;
+  let parsed = null;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return 0;
+  }
+  const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+  let loaded = 0;
+  for (const pair of entries) {
+    if (!Array.isArray(pair) || pair.length !== 2) continue;
+    const [key, entry] = pair;
+    if (typeof key !== 'string' || !key || !entry || typeof entry !== 'object') continue;
+    const url = normalizeChatUrl(entry.url);
+    if (!url || !Array.isArray(entry.records)) continue;
+    const userQueries = Math.max(1, Math.floor(Number(entry.userQueries) || 1));
+    chatStoreSet(store, key, { url, records: entry.records, userQueries }, limit);
+    loaded += 1;
+  }
+  return loaded;
+}
+
+/** Persist chatStore atomically (temp file + rename). Best effort. */
+export function saveChatStore(filePath, store = chatStore) {
+  if (!filePath) return false;
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const payload = JSON.stringify({ version: 1, entries: [...store.entries()] });
+    const tmp = `${filePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, payload, 'utf8');
+    fs.renameSync(tmp, filePath);
+    return true;
+  } catch {
+    try { fs.unlinkSync(`${filePath}.${process.pid}.tmp`); } catch {}
+    return false;
+  }
+}
+
+/** Summarize stored chat sessions without leaking prompts or tool outputs. */
+export function listStoredSessions(store = chatStore) {
+  const items = [];
+  for (const [key, entry] of store.entries()) {
+    const sep = key.indexOf('|');
+    const sessionId = sep >= 0 ? key.slice(0, sep) : key;
+    const role = sep >= 0 ? key.slice(sep + 1) : 'main';
+    items.push({
+      sessionId,
+      agent: role === 'main' ? 'main' : 'subagent',
+      keyHash: sha1Hex(key).slice(0, 8),
+      url: entry?.url ?? null,
+      userQueries: Number(entry?.userQueries) || 1,
+      records: Array.isArray(entry?.records) ? entry.records.length : 0
+    });
+  }
+  return items;
+}
+
+/** Delete all sessions or only entries matching a given sessionId (or keyHash). */
+export function deleteStoredSessions(store = chatStore, { sessionId = null, keyHash = null } = {}) {
+  let removed = 0;
+  for (const key of [...store.keys()]) {
+    const sep = key.indexOf('|');
+    const entrySession = sep >= 0 ? key.slice(0, sep) : key;
+    const matchesAll = !sessionId && !keyHash;
+    const matchesSession = Boolean(sessionId && entrySession === sessionId);
+    const matchesHash = Boolean(keyHash && sha1Hex(key).slice(0, 8) === keyHash);
+    if (matchesAll || matchesSession || matchesHash) {
+      store.delete(key);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+/**
+ * Answer short background CLI utility calls locally so they never open a
+ * Chrome tab, pollute chatStore or steal focus from real model turns.
+ * Only triggers on tool-less, system-less utility prompts with known markers.
+ */
+export function localUtilityResponse(body) {
+  if (systemText(body).trim()) return null;
+  if (toolDeclarations(body).length > 0) return null;
+  const text = firstUserText(body?.contents).trim();
+  if (!text) return null;
+
+  if (text.startsWith("Summarize the user's primary intent or goal in this conversation in ONE sentence")) {
+    const userMatch = /(?:^|\n)User:\s*(.+)/i.exec(text);
+    const line = (userMatch ? userMatch[1] : 'LV24 Gemini CLI session')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 77);
+    return { kind: 'text', utility: 'session-summary', text: line || 'LV24 Gemini CLI session' };
+  }
+
+  if (text.startsWith('Write one short, friendly sentence acknowledging a user steering update')) {
+    const inputMatch = /<user_input>\s*([\s\S]*?)\s*<\/user_input>/i.exec(text);
+    const snippet = (inputMatch ? inputMatch[1] : '').replace(/\s+/g, ' ').trim();
+    const reply = snippet
+      ? `Understood. ${snippet.length > 64 ? snippet.slice(0, 61) + '...' : snippet}`
+      : 'Understood. Adjusting the plan.';
+    return { kind: 'text', utility: 'steering-ack', text: reply };
+  }
+
+  return null;
+}
 
 export function chatStoreGet(store, key) {
   if (!store.has(key)) return null;
@@ -260,12 +390,13 @@ export async function readLocationHref(cdp) {
 export async function waitForNavigation(
   cdp,
   expectedPath,
-  { timeoutMs = NAVIGATION_TIMEOUT_MS, pollMs = HISTORY_POLL_MS } = {}
+  { timeoutMs = NAVIGATION_TIMEOUT_MS, pollMs = HISTORY_POLL_MS, previousPath = null } = {}
 ) {
   if (!cdp || typeof cdp.call !== 'function') return { ready: false, reason: 'no-cdp', path: '' };
   const started = Date.now();
   const deadline = started + Math.max(0, timeoutMs);
   let last = { ready: false, path: '' };
+  let sawUnload = false;
   do {
     try {
       const response = await cdp.call('Runtime.evaluate', {
@@ -279,8 +410,16 @@ export async function waitForNavigation(
     } catch {
       last = { ready: false, path: '' };
     }
+    if (!last.ready) sawUnload = true;
     if (last.ready) {
       if (last.path === expectedPath) return { ready: true, path: last.path, waitedMs: Date.now() - started };
+      if (!sawUnload && previousPath && previousPath !== expectedPath && last.path === previousPath) {
+        if (Date.now() < deadline) {
+          await sleep(Math.max(1, pollMs));
+          continue;
+        }
+        return { ready: false, reason: 'navigation-timeout', path: last.path, expectedPath };
+      }
       return { ready: false, reason: 'redirected', path: last.path, expectedPath };
     }
     if (Date.now() < deadline) await sleep(Math.max(1, pollMs));
@@ -397,14 +536,27 @@ export async function openChat(session, url, options = {}) {
   const target = normalizeChatUrl(url);
   if (!target) return { opened: false, reason: 'bad-url' };
   const expectedPath = new URL(target).pathname;
+  let previousPath = null;
+  try {
+    const before = await cdp.call('Runtime.evaluate', {
+      expression: navigationProbeExpression(),
+      returnByValue: true
+    });
+    const pathNow = String(before?.result?.value?.path ?? '');
+    if (/^\/app\/[0-9a-f]+$/i.test(pathNow) && pathNow !== expectedPath) {
+      previousPath = pathNow;
+    }
+  } catch {}
   const navigate = async () => {
     await cdp.call('Page.navigate', { url: target });
     await cdp.call('Page.bringToFront').catch(() => {});
+    await cdp.call('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
   };
   await navigate();
   const navigation = await waitForNavigation(cdp, expectedPath, {
     timeoutMs: options.navigationTimeoutMs ?? NAVIGATION_TIMEOUT_MS,
-    pollMs: options.pollMs
+    pollMs: options.pollMs,
+    previousPath
   }).catch((error) => ({ ready: false, reason: error.message }));
   if (!navigation.ready) {
     return {
@@ -430,6 +582,28 @@ function safeJson(value) {
   } catch {
     return '"[unserializable]"';
   }
+}
+
+const SCHEMA_NOISE_KEYS = new Set(['description', 'title', '$schema', 'examples', '$comment']);
+
+/** Strip verbose prose from a JSON schema while keeping all structural keys. */
+export function compactToolSchema(schema, depth = 0) {
+  if (!schema || typeof schema !== 'object' || depth > 12) return schema;
+  if (Array.isArray(schema)) return schema.map((item) => compactToolSchema(item, depth + 1));
+  const out = {};
+  for (const [key, value] of Object.entries(schema)) {
+    if (SCHEMA_NOISE_KEYS.has(key)) continue;
+    if (key === 'properties' && value && typeof value === 'object' && !Array.isArray(value)) {
+      const props = {};
+      for (const [propName, propSchema] of Object.entries(value)) {
+        props[propName] = compactToolSchema(propSchema, depth + 1);
+      }
+      out.properties = props;
+      continue;
+    }
+    out[key] = value && typeof value === 'object' ? compactToolSchema(value, depth + 1) : value;
+  }
+  return out;
 }
 
 function truncateText(text, limit) {
@@ -551,27 +725,82 @@ export function serializeTools(body, options = {}) {
 
 export const OUTPUT_CONTRACT = [
   '<output_contract>',
-  'Reply with exactly one JSON object and no prose, fences or markdown, in one of two shapes:',
-  '{"tool_calls":[{"name":"TOOL_NAME","args":{}}]}  - one or more tool calls; several array entries run in parallel',
-  '{"final":"..."}  - the task is done; this text is shown to the user',
+  'Reply with exactly one JSON object inside a ```json fenced code block and no other prose, in one of two shapes:',
+  '```json',
+  '{"tool_calls":[{"name":"TOOL_NAME","args":{}}]}',
+  '```',
+  'One or more tool calls; several array entries run in parallel.',
+  '```json',
+  '{"final":"..."}',
+  '```',
+  'The task is done; this text is shown to the user.',
+  'Always use a ```json code block so indentation, quotes and special characters in file edits stay exact.',
   'Use only tools declared above. Never invent tool results: after a CALL wait for the matching RESULT line.',
   'Prefer forward slashes in paths; inside JSON strings escape a backslash as \\\\ (for example C:\\\\path).',
-  'If no tool is needed, answer with {"final":"..."}.',
+  'If no tool is needed, answer with {"final":"..."} inside a ```json fenced code block.',
   '</output_contract>'
 ].join('\n');
+
+/**
+ * Continuation prompt with the same char budget as `planPrompt`: keeps all
+ * appended records when they fit, otherwise degrades oldest RESULT payloads
+ * down to 2000 chars and drops oldest delta records while keeping the tail.
+ */
+export function planDeltaPrompt(records, { maxChars } = {}) {
+  const limit = Number.isFinite(maxChars) && maxChars > 0 ? maxChars : defaultPromptLimit();
+  const list = (Array.isArray(records) ? records : []).map((record) => ({ ...record }));
+  const stats = {
+    maxChars: limit,
+    promptChars: 0,
+    totalTurns: list.length,
+    resultsTrimmed: 0,
+    turnsDropped: 0,
+    toolsShortened: 0,
+    overBudget: false
+  };
+  const assemble = () => {
+    const transcript = recordsToText(list);
+    return [
+      '<continue>',
+      'The system prompt, the tool declarations and the whole transcript before this delta are already in this chat. Continue the same task from where it stopped.',
+      `<transcript>\n${transcript || '(empty delta)'}\n</transcript>`,
+      OUTPUT_CONTRACT
+    ].join('\n\n');
+  };
+
+  let prompt = assemble();
+  if (prompt.length <= limit) {
+    stats.promptChars = prompt.length;
+    return { prompt, stats };
+  }
+
+  for (const record of list) {
+    if (prompt.length <= limit) break;
+    if (record.kind !== 'result') continue;
+    const trimmed = truncateText(record.payload, RESULT_CHAR_LIMIT);
+    if (trimmed === record.payload) continue;
+    record.payload = trimmed;
+    stats.resultsTrimmed += 1;
+    prompt = assemble();
+  }
+
+  while (prompt.length > limit && list.length > KEEP_TAIL_TURNS) {
+    list.shift();
+    stats.turnsDropped += 1;
+    prompt = assemble();
+  }
+
+  stats.promptChars = prompt.length;
+  stats.overBudget = prompt.length > limit;
+  return { prompt, stats };
+}
 
 /**
  * Continuation prompt: only the appended records. The system prompt, tool
  * declarations and the earlier transcript already live in the stored chat.
  */
-export function buildDeltaPrompt(records) {
-  const transcript = recordsToText(Array.isArray(records) ? records : []);
-  return [
-    '<continue>',
-    'The system prompt, the tool declarations and the whole transcript before this delta are already in this chat. Continue the same task from where it stopped.',
-    `<transcript>\n${transcript || '(empty delta)'}\n</transcript>`,
-    OUTPUT_CONTRACT
-  ].join('\n\n');
+export function buildDeltaPrompt(records, options = {}) {
+  return planDeltaPrompt(records, options).prompt;
 }
 
 // ---------------------------------------------------------------------------
@@ -614,7 +843,7 @@ export function legacyModelMapping(name) {
   const text = String(name ?? '').trim().toLowerCase();
   if (!text) return null;
   if (text.includes('ultra') || text.includes('carbon')) return 'carbon';
-  if (text.includes('flash-lite')) return 'flash';
+  if (text.includes('flash-lite')) return 'hydrogen';
   if (text.includes('flash')) return 'hydrogen';
   if (text.includes('pro')) return 'neon';
   if (text === 'auto') return 'auto';
@@ -679,9 +908,11 @@ export function modelSelectionOrThrow(selection) {
  * Build the prompt plus budget stats. The returned object lets the handler log
  * request bytes, prompt bytes and the degradation that was applied.
  */
-export function planPrompt(body, { maxChars } = {}) {
+export function planPrompt(body, { maxChars, rdcDevice = null } = {}) {
   const limit = Number.isFinite(maxChars) && maxChars > 0 ? maxChars : defaultPromptLimit();
-  const system = systemText(body);
+  const baseSystem = systemText(body);
+  const deviceHint = rdcDevice ? `Preferred lv24-RDC device for this session: ${rdcDevice}.` : '';
+  const system = [baseSystem, deviceHint].filter(Boolean).join('\n\n');
   const systemBlock = `<system>\n${system || '(no system instruction)'}\n</system>`;
   const tools = toolDeclarations(body);
   const records = transcriptRecords(body.contents);
@@ -692,6 +923,7 @@ export function planPrompt(body, { maxChars } = {}) {
     resultsTrimmed: 0,
     turnsDropped: 0,
     toolsShortened: 0,
+    schemasCompacted: 0,
     overBudget: false
   };
 
@@ -744,6 +976,17 @@ export function planPrompt(body, { maxChars } = {}) {
     if (trimmed === tool.description) continue;
     tool.description = trimmed;
     stats.toolsShortened += 1;
+    prompt = assemble();
+  }
+
+  // 4. Compact nested JSON-schema prose while keeping all structural keys.
+  for (const tool of tools) {
+    if (prompt.length <= limit) break;
+    const before = safeJson(tool.schema);
+    const compacted = compactToolSchema(tool.schema);
+    if (safeJson(compacted) === before) continue;
+    tool.schema = compacted;
+    stats.schemasCompacted += 1;
     prompt = assemble();
   }
 
@@ -1069,6 +1312,7 @@ export async function resetChat(session, { timeoutMs = RESET_TIMEOUT_MS, pollMs 
   const started = Date.now();
   await cdp.call('Page.navigate', { url: GEMINI_APP_URL });
   await cdp.call('Page.bringToFront').catch(() => {});
+  await cdp.call('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
   const deadline = Date.now() + Math.max(0, timeoutMs);
   let last = null;
   while (Date.now() < deadline) {
@@ -1100,7 +1344,7 @@ async function captureChatUrl(session, result) {
 
 async function handleGenerate(
   body,
-  { requestBytes = 0, sessionId = DEFAULT_SESSION_ID, requestedModel = null } = {}
+  { requestBytes = 0, sessionId = DEFAULT_SESSION_ID, requestedModel = null, rdcDevice = null } = {}
 ) {
   const config = body?.generationConfig ?? {};
   const mime = String(config.responseMimeType ?? '')
@@ -1109,6 +1353,12 @@ async function handleGenerate(
     .toLowerCase();
   if (mime === 'application/json') {
     return { kind: 'json', value: jsonForSchema(config.responseJsonSchema ?? config.responseSchema) };
+  }
+
+  const utility = localUtilityResponse(body);
+  if (utility) {
+    console.log(`gateway utility=${utility.utility} bytes=${requestBytes} answerChars=${utility.text.length}`);
+    return { kind: 'text', text: utility.text };
   }
 
   const selection = modelSelectionOrThrow(
@@ -1126,17 +1376,34 @@ async function handleGenerate(
   const key = conversationKey(body, sessionId);
   const stored = chatStoreGet(chatStore, key);
   const toolNames = toolDeclarations(body).map((tool) => tool.name);
-  const session = await getSession();
-
+  const startedAt = Date.now();
+  const reqId = ++requestSeq;
+  requestsTotal += 1;
+  const slot = await tabPool.acquire(key);
+  const session = slot.session;
+  activeRequests.set(reqId, { key: shortKeyLabel(key), model: selection.alias, tabId: slot.id, startedAt });
+  let broken = false;
+  let releaseUrl = slot.currentUrl;
+  let releaseKey = slot.boundKey;
+  try {
   let mode = 'new';
   let prompt = null;
   let stats = null;
 
   if (stored?.url && isPrefixExtension(stored.records, records)) {
     const storedUserQueries = Math.max(1, Math.floor(Number(stored.userQueries) || 1));
-    const opened = await openChat(session, stored.url, {
-      firstUserText: firstUserTextFromRecords(stored.records),
-      minUserQueries: storedUserQueries
+    const opened = await tabPool.withUiLock(async () => {
+      if (slot.currentUrl === stored.url) {
+        const liveHref = await readLocationHref(session.cdp).catch(() => null);
+        const liveCount = await readUserQueryCount(session.cdp);
+        if (normalizeChatUrl(liveHref) === stored.url && liveCount !== null && liveCount >= storedUserQueries) {
+          return { opened: true, url: stored.url, count: liveCount, fastPath: true };
+        }
+      }
+      return openChat(session, stored.url, {
+        firstUserText: firstUserTextFromRecords(stored.records),
+        minUserQueries: storedUserQueries
+      });
     }).catch((error) => ({
       opened: false,
       reason: error.message,
@@ -1145,7 +1412,9 @@ async function handleGenerate(
     }));
     if (opened.opened) {
       mode = 'continue';
-      prompt = buildDeltaPrompt(records.slice(stored.records.length));
+      const planned = planDeltaPrompt(records.slice(stored.records.length));
+      prompt = planned.prompt;
+      stats = planned.stats;
     } else {
       console.error(
         `gateway chat continue failed: ${opened.reason ?? 'unknown'} ` +
@@ -1155,41 +1424,55 @@ async function handleGenerate(
   }
 
   if (mode === 'new') {
-    chatStore.delete(key);
-    const planned = planPrompt(body);
+    const planned = planPrompt(body, { rdcDevice });
     prompt = planned.prompt;
     stats = planned.stats;
-    const reset = await resetChat(session).catch((error) => ({ reset: false, reason: error.message }));
+    const reset = await tabPool.withUiLock(() => resetChat(session)).catch((error) => ({ reset: false, reason: error.message }));
     if (!reset.reset) {
       console.error(`gateway chat reset failed: ${reset.reason ?? 'unknown'} (continuing in the current chat)`);
     }
   }
 
-  const result = await askGemini(prompt, {
-    cdp: session.cdp,
-    model: selection.alias,
-    glic: false,
-    timeoutMs: TIMEOUT_MS
-  });
+  let result;
+  try {
+    result = await askGemini(prompt, {
+      cdp: session.cdp,
+      model: selection.alias,
+      glic: false,
+      timeoutMs: TIMEOUT_MS,
+      withUiLock: (fn) => tabPool.withUiLock(fn)
+    });
+  } catch (error) {
+    if (isCdpTransportError(error) || session?.cdp?.isOpen?.() === false) broken = true;
+    throw error;
+  }
 
   const captured = await captureChatUrl(session, result);
   const countAfter = await readUserQueryCount(session.cdp);
   const update = updateChatEntry(chatStore, key, { mode, stored, captured, records, countAfter });
+  if (chatStoreFilePath) saveChatStore(chatStoreFilePath, chatStore);
   if (update.warning) console.error(`gateway chat URL mismatch: ${update.warning}`);
   const entryUrl = update.url;
   const userQueries = update.userQueries ?? 1;
+  releaseUrl = entryUrl ?? null;
+  releaseKey = entryUrl ? key : null;
 
   const parsed = parseModelAnswers(result.answer, toolNames);
   const callCount = parsed.calls?.length ?? 0;
+  const elapsedMs = Date.now() - startedAt;
   console.log(
-    `gateway chat=${mode} key=${shortKeyLabel(key)} url=${entryUrl ?? '-'} userQueries=${entryUrl ? userQueries : '-'} ` +
-      `model=${selection.alias} ` +
-      `modelSource=${selection.source} bytes=${requestBytes} promptChars=${prompt.length} ` +
+    `gateway chat=${mode} tab=${slot.id} key=${shortKeyLabel(key)} url=${entryUrl ?? '-'} userQueries=${entryUrl ? userQueries : '-'} ` +
+      `model=${selection.alias} modelSource=${selection.source} bytes=${requestBytes} promptChars=${prompt.length} ` +
       `resultsTrimmed=${stats?.resultsTrimmed ?? 0} turnsDropped=${stats?.turnsDropped ?? 0} ` +
-      `toolsShortened=${stats?.toolsShortened ?? 0} overBudget=${Boolean(stats?.overBudget)} ` +
-      `calls=${callCount} answerChars=${String(result.answer ?? '').length}`
+      `toolsShortened=${stats?.toolsShortened ?? 0} schemasCompacted=${stats?.schemasCompacted ?? 0} overBudget=${Boolean(stats?.overBudget)} ` +
+      `calls=${callCount} answerChars=${String(result.answer ?? '').length} ` +
+      `elapsedMs=${elapsedMs} queueDepth=${tabPool.stats().waiting}`
   );
   return parsed.calls ? { kind: 'calls', calls: parsed.calls } : { kind: 'text', text: parsed.text };
+  } finally {
+    activeRequests.delete(reqId);
+    tabPool.release(slot, { boundKey: releaseKey, currentUrl: releaseUrl, broken });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1208,7 +1491,43 @@ export function modelsPayload(model = MODEL) {
   };
 }
 
+/** Live health and queue snapshot for `lv24-gemini doctor` and `gateway status`. */
+export function healthPayload({
+  port = PORT,
+  servedModel = MODEL,
+  startedAt = GATEWAY_STARTED_AT,
+  tabs = tabPool.stats(),
+  currentActiveRequests = [...activeRequests.values()],
+  chatCount = chatStore.size,
+  totalRequests = requestsTotal
+} = {}) {
+  const now = Date.now();
+  const mappedActive = currentActiveRequests.map((item) => ({
+    key: item.key,
+    model: item.model,
+    tabId: item.tabId ?? null,
+    elapsedMs: Math.max(0, now - item.startedAt)
+  }));
+  return {
+    ok: true,
+    service: 'lv24-gemini-gateway',
+    pid: process.pid,
+    port,
+    servedModel,
+    uptimeSec: Math.max(0, Math.floor((now - startedAt) / 1000)),
+    cdpConnected: tabs.active > 0,
+    tabs,
+    queueDepth: tabs.waiting,
+    activeRequest: mappedActive[0] ?? null,
+    activeRequests: mappedActive,
+    chatCount,
+    chatStoreLimit: CHAT_STORE_LIMIT,
+    requestsTotal: totalRequests
+  };
+}
+
 function sendApiResult(res, result, stream) {
+  if (res.writableEnded || res.destroyed) return;
   const payload = buildApiResponse(result);
   if (stream) {
     res.writeHead(200, {
@@ -1223,11 +1542,53 @@ function sendApiResult(res, result, stream) {
   }
 }
 
-export function createGatewayServer() {
+/** Map non-transient client/auth/focus errors to 4xx so gemini-cli stops retry storms. */
+export function gatewayErrorStatus(error) {
+  if (Number.isInteger(error?.statusCode)) {
+    const code = error.statusCode;
+    return { httpStatus: code, grpcStatus: code === 400 ? 'INVALID_ARGUMENT' : 'INTERNAL' };
+  }
+  const errCode = String(error?.code ?? '');
+  if (errCode === 'model-unavailable') return { httpStatus: 400, grpcStatus: 'INVALID_ARGUMENT' };
+  if (errCode === 'login-required' || errCode === 'consent-required') {
+    return { httpStatus: 401, grpcStatus: 'UNAUTHENTICATED' };
+  }
+  if (errCode === 'background-tab') return { httpStatus: 412, grpcStatus: 'FAILED_PRECONDITION' };
+  return { httpStatus: 500, grpcStatus: 'INTERNAL' };
+}
+
+export function createGatewayServer({ maxBodyBytes = MAX_REQUEST_BODY_BYTES } = {}) {
   return http.createServer((req, res) => {
     const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
+    let bodyBytes = 0;
+    let aborted = false;
+    req.on('error', () => {
+      aborted = true;
+    });
+    req.on('data', (chunk) => {
+      if (aborted) return;
+      bodyBytes += chunk.length;
+      if (bodyBytes > maxBodyBytes) {
+        aborted = true;
+        if (!res.writableEnded && !res.destroyed) {
+          res.writeHead(413, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 413,
+                message: `Request body exceeds limit of ${maxBodyBytes} bytes`,
+                status: 'RESOURCE_EXHAUSTED'
+              }
+            })
+          );
+        }
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
     req.on('end', async () => {
+      if (aborted) return;
       const url = req.url || '/';
       const bodyText = Buffer.concat(chunks).toString('utf8');
       let body = {};
@@ -1236,6 +1597,28 @@ export function createGatewayServer() {
       } catch {}
       console.log(`${req.method} ${url} bytes=${bodyText.length}`);
 
+      if (req.method === 'GET' && /\/(?:v1beta\/)?health(\?|$)/.test(url)) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(healthPayload()));
+        return;
+      }
+      if (/^\/(?:v1beta\/)?sessions(\?|$)/.test(url)) {
+        const parsedUrl = new URL(url, 'http://127.0.0.1');
+        if (req.method === 'GET') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, sessions: listStoredSessions(chatStore) }));
+          return;
+        }
+        if (req.method === 'DELETE') {
+          const sessionId = parsedUrl.searchParams.get('session') || null;
+          const keyHash = parsedUrl.searchParams.get('key') || null;
+          const removed = deleteStoredSessions(chatStore, { sessionId, keyHash });
+          if (chatStoreFilePath) saveChatStore(chatStoreFilePath, chatStore);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, removed, remaining: chatStore.size }));
+          return;
+        }
+      }
       if (req.method === 'GET' && /\/models(\?|$)/.test(url)) {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify(modelsPayload()));
@@ -1249,24 +1632,24 @@ export function createGatewayServer() {
 
       const stream = /streamGenerateContent/i.test(url);
       try {
-        const result = await enqueue(() =>
-          handleGenerate(body, {
-            requestBytes: bodyText.length,
-            sessionId: sessionIdFromHeaders(req.headers),
-            requestedModel: requestedModelFromUrl(url)
-          })
-        );
+        const result = await handleGenerate(body, {
+          requestBytes: bodyText.length,
+          sessionId: sessionIdFromHeaders(req.headers),
+          requestedModel: requestedModelFromUrl(url),
+          rdcDevice: rdcDeviceFromHeaders(req.headers)
+        });
         sendApiResult(res, result, stream);
       } catch (error) {
-        const status = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
+        const { httpStatus, grpcStatus } = gatewayErrorStatus(error);
         console.error(`gateway error: ${error.message}`);
-        res.writeHead(status, { 'content-type': 'application/json' });
+        if (res.writableEnded || res.destroyed) return;
+        res.writeHead(httpStatus, { 'content-type': 'application/json' });
         res.end(
           JSON.stringify({
             error: {
-              code: status,
+              code: httpStatus,
               message: error.message,
-              status: status === 400 ? 'INVALID_ARGUMENT' : 'INTERNAL',
+              status: grpcStatus,
               ...(Array.isArray(error?.choices) ? { choices: error.choices } : {})
             }
           })
@@ -1302,14 +1685,26 @@ function isDirectRun() {
   }
 }
 
-const directServer = isDirectRun() ? startServer() : null;
+function resolveChatStoreFile() {
+  const raw = process.env.LV24_GATEWAY_CHAT_STORE_FILE;
+  if (raw === 'off' || raw === '0' || raw === 'none') return null;
+  return raw && raw.trim() ? path.resolve(raw.trim()) : DEFAULT_CHAT_STORE_FILE;
+}
+
+const directServer = isDirectRun()
+  ? (() => {
+      chatStoreFilePath = resolveChatStoreFile();
+      const restored = loadChatStore(chatStoreFilePath, chatStore);
+      if (restored > 0) console.log(`lv24-gemini gateway restored ${restored} chat(s) from store`);
+      return startServer();
+    })()
+  : null;
 
 if (directServer) {
   const shutdown = async () => {
     directServer.close();
     try {
-      const session = await sessionPromise;
-      await session?.close?.();
+      await tabPool.closeAll();
     } catch {}
     process.exit(0);
   };
