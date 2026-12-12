@@ -150,7 +150,21 @@ emulates tool calls, so the official TUI/tools/MCP work again for consumer
 accounts.
 
 ```powershell
-node bin\lv24-gemini.mjs -p "List the files in src" --output-format text --approval-mode plan --skip-trust
+# interactive autonomous TUI (default --approval-mode yolo, model lv24-neon)
+lv24-gemini
+
+# resume a named chat session or target a specific lv24-RDC fallback machine
+lv24-gemini --session sprint-1 --device Home
+
+# diagnostics and background gateway control
+lv24-gemini doctor
+lv24-gemini gateway start | status | restart | stop | logs
+lv24-gemini sessions list | delete <id> | clear
+lv24-gemini autopilot --tasks tasks.md --interval 15m
+lv24-gemini help
+
+# read-only headless check
+node bin\lv24-gemini.mjs -p "List the files in src" --output-format text --approval-mode plan
 ```
 
 For remote/web use, the existing Desktop Commander MCP bridge can launch it via

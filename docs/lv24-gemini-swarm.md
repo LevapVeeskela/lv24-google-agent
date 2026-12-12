@@ -1,4 +1,4 @@
-# LV24 Gemini swarm: agents, `/swarm`, `/review`
+# LV24 Gemini swarm: agents, `/swarm`, `/review`, `/verify`
 
 Swarm = the parent session splits a task into packages with disjoint file zones,
 delegates each package to a native subagent in **one** model turn, then reviews,
@@ -17,6 +17,8 @@ profiles/lv24/.gemini/
   agents/lv24-implementer.md  scoped edits
   commands/swarm.toml         /swarm <task>
   commands/review.toml        /review <files or diff range>
+  commands/verify.toml        /verify [scope] (parallel review + test gate)
+  policies/lv24-autonomous.toml  autonomous permissions for main and subagents
 ```
 
 Agent names are slugs and also the tool names the parent calls. Custom agents are
@@ -67,11 +69,13 @@ Implementation plus independent verification (recommended floor):
 /swarm P1: implement X in src/foo.mjs. P2: independently verify it with tests and report evidence.
 ```
 
-Review:
+Review and parallel commit-readiness verification:
 
 ```text
 /review src/gemini.mjs
 /review diff master...HEAD -- gateway/ test/
+/verify
+/verify gateway/ test/gateway.test.mjs
 ```
 
 Agents are tools, not `@mentions`: ask the parent to call `invoke_agent` with

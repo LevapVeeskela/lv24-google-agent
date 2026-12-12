@@ -38,11 +38,21 @@ cd C:\0project\lv24-google-agent\main
 npm run gemini-cli:install
 npm run gemini-cli:build
 
-# interactive TUI from any directory
-lv24-gemini --skip-trust
+# interactive autonomous TUI from any directory (defaults: --approval-mode yolo, model lv24-neon)
+lv24-gemini
 
-# headless
-lv24-gemini -p "Summarize this repo" --output-format text --approval-mode plan --skip-trust
+# resume a named chat session and pin an lv24-RDC fallback device
+lv24-gemini --session sprint-1 --device Home
+
+# diagnostics and background gateway lifecycle
+lv24-gemini doctor [--json]
+lv24-gemini gateway start | status | restart | stop | logs [-n 40] [--json]
+lv24-gemini sessions [list | delete <id> | clear] [--json]
+lv24-gemini autopilot --tasks tasks.md [--interval 15m] [--report out.md]
+lv24-gemini help
+
+# read-only headless run
+lv24-gemini -p "Summarize this repo" --output-format text --approval-mode plan
 
 # stream-json (the bridge format)
 lv24-gemini -p "List the files in src" --output-format stream-json --approval-mode plan --skip-trust
@@ -67,26 +77,30 @@ request opens the signed-in Chrome profile
 `.gagent/gemini-profile` (port 9666). The gateway log is
 `.gagent/gemini-gateway.log`.
 
-Approval modes are the official ones: `plan` (read-only), `auto_edit`
-(auto-approve edits), `yolo` (all tools; use only in an isolated workspace).
+By default the launcher starts in full autonomous mode (`--approval-mode yolo`,
+override via `LV24_GEMINI_APPROVAL_MODE=plan|auto_edit|default|off` or an
+explicit CLI flag), disables folder-trust downgrades, marks all profile MCP
+servers trusted, and installs `policies/lv24-autonomous.toml` so main and swarm
+subagents run without prompts. Use `--approval-mode plan` for read-only work.
 
 ## Models and thinking
 
 The CLI sends the selected model in the request path
 (`/models/<name>:generateContent`); the gateway maps it to a Gemini web model.
-The profile adds `modelConfigs.modelDefinitions` for four proxy names and enables
-`experimental.dynamicModelConfiguration`, so the TUI `/model` dialog lists them
-and `/model set` accepts them without forking the CLI.
+The profile sets default `model.name = "lv24-neon"`, enables
+`experimental.dynamicModelConfiguration`, keeps only the three working web
+models visible in `/model` (`lv24-auto`, `lv24-hydrogen`, `lv24-neon`), and
+hides upstream `gemini-*` / `gemma-*` entries without modifying vendored CLI.
 
 | CLI model | Web model | Notes |
 | --- | --- | --- |
 | `lv24-auto` | Auto | adaptive; the web app picks per prompt |
 | `lv24-hydrogen` | Hydrogen | fast, everyday work |
-| `lv24-neon` | Neon | deeper analysis; the usual default |
-| `lv24-flash` | Flash-Lite | account-dependent |
+| `lv24-neon` | Neon | deeper analysis; the default |
+| `lv24-flash` | Flash-Lite | hidden from `/model`; account-dependent |
 | `gemini-*-pro` | Neon | legacy Gemini name |
 | `gemini-*-flash` | Hydrogen | legacy Gemini name |
-| `gemini-*-flash-lite` | Flash-Lite | legacy Gemini name; matched first |
+| `gemini-*-flash-lite` | Hydrogen | mapped to Hydrogen (normal web UI has no Flash-Lite) |
 | unknown legacy name | default | falls back to `LV24_GATEWAY_MODEL` or Neon |
 | `lv24-carbon`, `*ultra*`, `*carbon*` | — | rejected (Ultra/Carbon locked) |
 | unknown `lv24-*` | — | rejected (400) |
@@ -116,16 +130,21 @@ Neon and `LOW`/`MEDIUM` to Hydrogen. This is a model proxy, not real reasoning
 control: the normal Gemini web app has no low/medium/high switch, and Glic
 reasoning levels remain unsupported.
 
-## Chat continuity
+## Chat continuity and parallel tab pool
 
 The gateway keeps one Gemini web chat per conversation: one for the main
-`lv24-gemini` session and one per subagent task. A tool loop and later TUI
-prompts continue in the same chat by sending only the appended transcript. A new
-`lv24-gemini` process opens a new chat. A second launcher reuses the gateway on
-`127.0.0.1:9778`; exiting the launcher that owns it stops the gateway for
-sibling CLIs. Chat reuse waits until the restored chat renders at least the
-stored number of real `user-query` nodes; synthetic transcript records never
-count as history.
+`lv24-gemini` session and one per subagent task (keyed by system prefix + all
+non-empty parts of the first user message). Follow-up turns continue in the same
+chat with a 100K-char delta budget (`planDeltaPrompt`). Pass `--session <id>`
+(or `LV24_GEMINI_SESSION`) to resume a chat across restarts; `chatStore` is
+persisted atomically to `.gagent/chat-store.json` (disable via
+`LV24_GATEWAY_CHAT_STORE_FILE=off`).
+
+`gateway/tab-pool.mjs` keeps a bounded pool of 1..4 Chrome tabs (default
+`LV24_GATEWAY_TABS=3`) with `conversationKey -> tab` affinity: foreground UI
+steps run under a short lock while answer polling runs in parallel across tabs.
+`GET /health` exposes live PID, tabs, queue depth, active requests and chat
+count, and the pool auto-recovers if a CDP WebSocket drops.
 
 ## Remote / web via Desktop Commander MCP
 
@@ -202,7 +221,8 @@ profiles/lv24/.gemini/
   settings.json     MCP servers, AGENTS.md context, subagents flag
   AGENTS.md         inline workspace-policy digest + CLI rules
   agents/*.md       subagent definitions (user scope)
-  commands/*.toml   /swarm and /review commands
+  commands/*.toml   /swarm, /review and /verify commands
+  policies/*.toml   lv24-autonomous.toml user-tier permissions
 ```
 
 ### Launcher sync
@@ -232,9 +252,12 @@ prompt budget stays usable.
 | `engram` | `C:/Users/Veeskela/.local/bin/engram.exe mcp --tools=agent` | 5: mem_save, mem_search, mem_context, mem_get_observation, mem_current_project |
 | `context7` | `C:/nvm4w/nodejs/node.exe C:/Users/Veeskela/AppData/Local/npm-cache/_npx/eea2bd7412d4593b/node_modules/@upstash/context7-mcp/dist/index.js` | 2: resolve-library-id, query-docs |
 | `codegraph` | `node C:/nvm4w/nodejs/node_modules/@colbymchenry/codegraph/npm-shim.js serve --mcp` | 1: codegraph_explore |
+| `lv24-rdc` | `https://mcp.lv24.by/mcp` (Streamable HTTP, OAuth) | 8: list_devices, list_roots, list_files, read_text, search_text, execute_command, edit_block, apply_edit |
 
-Every server has an `includeTools` allowlist; the four servers expose 18 tools
-instead of the servers' full 47 (brain 21, engram 23, context7 2, codegraph 1).
+Every server is trusted and scoped by an `includeTools` allowlist (26 tools
+total across 5 servers). `lv24-rdc` serves as an automatic fallback when a local
+built-in tool fails unexpectedly and enables multi-machine work (`--device <name>`
+or `LV24_RDC_DEVICE`); authenticate once with `/mcp auth lv24-rdc` (uses first-party `lv24-mcp-desktop` with baseline scopes; tick optional `system:exec`/`processes:exec` on the consent screen for remote `execute_command`).
 
 `basic-memory` is intentionally absent: `bm.exe mcp` is broken in this
 environment. It exits with
@@ -271,8 +294,9 @@ the skills live apart.
 
 ### Agents and commands
 
-`agents/*.md` (read-only explorer/reviewer/verifier, scoped implementer) and
-`commands/*.toml` (`/swarm`, `/review`) are implemented by the profile package;
+`agents/*.md` (read-only explorer/reviewer/verifier, scoped implementer),
+`commands/*.toml` (`/swarm`, `/review`, `/verify`) and
+`policies/lv24-autonomous.toml` are implemented by the profile package;
 they are discovered from the synced HOME as user-scope definitions. Check with
 `/agents list` and `/commands list`.
 
@@ -295,9 +319,10 @@ they are discovered from the synced HOME as user-scope definitions. Check with
   escaping errors (for example Windows paths) and falls back to text for
   genuinely malformed answers. Validate names and arguments.
 - The gateway forwards the full system prompt, ordered transcript and tool
-  schemas with a 100K-char budget (`LV24_GATEWAY_MAX_CHARS`). Long prompts
-  reduce JSON reliability. One Chrome tab serializes model turns, so swarm
-  workers overlap tool work but queue their model calls.
+  schemas with a 100K-char budget (`LV24_GATEWAY_MAX_CHARS`) on both new and
+  `continue` delta turns. `TabPool` parallelizes answer polling across up to
+  `LV24_GATEWAY_TABS` (default 3, max 4) Chrome tabs while serializing only
+  short foreground focus/submit steps.
 - Plan mode exposes only read-only built-ins plus MCP resource tools. A narrow
   MCP call needs `auto_edit` or `yolo`; keep the prompt scoped.
 - Glic reasoning levels remain unavailable (normal Neon only).
@@ -312,9 +337,12 @@ they are discovered from the synced HOME as user-scope definitions. Check with
 
 ```
 main/gemini-cli/          vendored official CLI (Apache-2.0)
-main/gateway/server.mjs   Gemini API gateway + tool-call emulation
-main/bin/lv24-gemini.mjs  local launcher + profile sync
-main/profiles/lv24/.gemini/  agentic profile (settings, AGENTS.md, agents, commands)
+main/gateway/server.mjs      Gemini API gateway + /health + chat-store persistence
+main/gateway/tab-pool.mjs    bounded Chrome tab pool (1..4 tabs) for parallel /swarm
+main/bin/lv24-gemini.mjs     local launcher + profile sync + --session/--device
+main/bin/lv24-gemini-ops.mjs       doctor, gateway & sessions helpers
+main/bin/lv24-gemini-autopilot.mjs autonomous checklist/interval loop runner
+main/profiles/lv24/.gemini/  agentic profile (settings, AGENTS.md, agents, commands, policies)
 main/bin/gemini.cmd       bridge PATH shim
 main/docs/lv24-gemini-cli.md
 ```
