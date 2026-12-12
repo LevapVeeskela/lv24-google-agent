@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   analyzeFanout,
@@ -15,6 +17,8 @@ import {
   inspectMcpServers,
   parseLauncherArgs,
   resolveCdpPort,
+  resolveProfileDir,
+  syncManagedDir,
   tailFileLines
 } from '../bin/lv24-gemini-ops.mjs';
 
@@ -234,3 +238,37 @@ test('resolveCdpPort validates port range strictly and falls back on invalid val
   assert.equal(resolveCdpPort('70000'), 9666);
   assert.equal(resolveCdpPort(''), 9666);
 });
+
+test('buildCustomHeaders preserves comma-bearing header values and syncManagedDir prunes stale files', () => {
+  const headers = buildCustomHeaders(
+    'If-Modified-Since: Sat, 12 Dec 2026 00:00:00 GMT, Accept-Language: en, ru, X-LV24-Session: old',
+    'sess-2',
+    'Home'
+  );
+  assert.equal(
+    headers,
+    'If-Modified-Since: Sat, 12 Dec 2026 00:00:00 GMT, Accept-Language: en, ru, X-LV24-Session: sess-2, X-LV24-Rdc-Device: Home'
+  );
+
+  const root = path.resolve(PROFILE_DIR, '..', '..', '..');
+  assert.ok(resolveProfileDir(root, 'default').endsWith(path.join('profiles', 'default', '.gemini')));
+  assert.ok(resolveProfileDir(root, '').endsWith(path.join('profiles', 'lv24', '.gemini')));
+
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'lv24-sync-'));
+  try {
+    const src = path.join(tmpBase, 'src');
+    const dst = path.join(tmpBase, 'dst');
+    fs.mkdirSync(src, { recursive: true });
+    fs.mkdirSync(dst, { recursive: true });
+    fs.writeFileSync(path.join(src, 'keep.toml'), 'ok', 'utf8');
+    fs.writeFileSync(path.join(dst, 'stale.toml'), 'old', 'utf8');
+    const res = syncManagedDir(src, dst);
+    assert.equal(res.copied, 1);
+    assert.equal(res.pruned, 1);
+    assert.equal(fs.existsSync(path.join(dst, 'keep.toml')), true);
+    assert.equal(fs.existsSync(path.join(dst, 'stale.toml')), false);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+

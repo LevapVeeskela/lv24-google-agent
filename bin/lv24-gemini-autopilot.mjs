@@ -215,6 +215,10 @@ export function printAutopilotHelp() {
     'Usage:',
     '  lv24-gemini autopilot --tasks <checklist.md> [options]',
     '  lv24-gemini autopilot --prompt "<initial task>" [--continue-prompt "продолжай"] [options]',
+    '  lv24-gemini autopilot start <--tasks file.md | --prompt "..."> [options]',
+    '  lv24-gemini autopilot status [--json]',
+    '  lv24-gemini autopilot logs [-n 40] [--json]',
+    '  lv24-gemini autopilot stop [--json]',
     '',
     'Options:',
     '  --session <id>          Named session for chat continuity (default: autopilot-<ts>)',
@@ -398,6 +402,95 @@ async function executeAutopilotSteps({ opts, mode, session, tasksPath, pendingTa
   return summary;
 }
 
+
+function stateFilePath(root) {
+  return path.join(root, '.gagent', 'autopilot-state.json');
+}
+
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (err) { return err?.code === 'EPERM'; }
+}
+
+export function readAutopilotState(root) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(stateFilePath(root), 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch { return null; }
+}
+
+export function writeAutopilotState(root, state) {
+  return writeReportAtomically(stateFilePath(root), JSON.stringify(state, null, 2) + '\n');
+}
+
+function tailLines(filePath, count = 40) {
+  try {
+    const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
+    if (lines.length && lines[lines.length - 1] === '') lines.pop();
+    return lines.slice(-Math.max(1, count));
+  } catch { return []; }
+}
+
+async function startBackgroundAutopilot({ root, launcherPath, cwd, rest, json }) {
+  const fwd = rest.filter((a) => a !== '--json');
+  const parsed = parseAutopilotArgs(fwd);
+  if (parsed.error) { console.error(parsed.error); return 1; }
+  if (parsed.opts.help) { printAutopilotHelp(); return 0; }
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const session = parsed.opts.session || `autopilot-${stamp}`;
+  const reportFile = path.resolve(cwd, parsed.opts.reportFile || path.join(root, '.gagent', `autopilot-${session}.md`));
+  const logFile = path.join(root, '.gagent', `autopilot-${session}.log`);
+  const cArgs = ['autopilot', ...fwd];
+  if (!parsed.opts.session) cArgs.push('--session', session);
+  if (!parsed.opts.reportFile) cArgs.push('--report', reportFile);
+  fs.mkdirSync(path.dirname(logFile), { recursive: true });
+  const fd = fs.openSync(logFile, 'w');
+  const child = spawn(process.execPath, [launcherPath, ...cArgs], {
+    cwd, env: process.env, detached: true, windowsHide: true, stdio: ['ignore', fd, fd]
+  });
+  child.unref(); fs.closeSync(fd);
+  const st = { pid: child.pid, session, mode: parsed.opts.tasksFile ? 'tasks' : 'prompt', reportFile, logFile, startedAt: new Date().toISOString() };
+  writeAutopilotState(root, st);
+  if (json) console.log(JSON.stringify({ ok: true, running: true, ...st }, null, 2));
+  else console.log(`Started autopilot pid=${child.pid} session=${session}\n  log: ${logFile}\n  report: ${reportFile}`);
+  return 0;
+}
+
+async function runAutopilotSubcommand({ action, root, launcherPath, cwd, rest }) {
+  const json = rest.includes('--json');
+  if (action === 'start') return startBackgroundAutopilot({ root, launcherPath, cwd, rest, json });
+  const st = readAutopilotState(root);
+  if (!st) {
+    if (json) console.log(JSON.stringify({ ok: true, running: false, state: null }, null, 2));
+    else console.log('No autopilot background run recorded.');
+    return 0;
+  }
+  if (action === 'logs') {
+    const idx = rest.findIndex((a) => a === '-n' || a === '--lines');
+    const n = idx >= 0 ? Number(rest[idx + 1]) : 40;
+    const lines = tailLines(st.logFile, Number.isInteger(n) && n > 0 ? n : 40);
+    if (json) console.log(JSON.stringify({ ok: true, logFile: st.logFile, lines }, null, 2));
+    else console.log(lines.length ? lines.join('\n') : `(no log entries in ${st.logFile})`);
+    return 0;
+  }
+  const running = isPidAlive(st.pid);
+  if (action === 'status') {
+    let reportStatus = null;
+    try {
+      const m = /\*\*Status:\*\*\s*(.+)/.exec(fs.readFileSync(st.reportFile, 'utf8'));
+      if (m) reportStatus = m[1].trim();
+    } catch {}
+    if (json) console.log(JSON.stringify({ ok: true, running, reportStatus, ...st }, null, 2));
+    else console.log(`autopilot: ${running ? 'running' : 'stopped'} pid=${st.pid} session=${st.session}${reportStatus ? ` status=${reportStatus}` : ''}\n  report: ${st.reportFile}`);
+    return 0;
+  }
+  if (running) stopTree({ pid: st.pid });
+  writeAutopilotState(root, { ...st, stoppedAt: new Date().toISOString() });
+  if (json) console.log(JSON.stringify({ ok: true, stopped: running, pid: st.pid, session: st.session }, null, 2));
+  else console.log(running ? `Stopped autopilot pid=${st.pid} (${st.session}).` : `Autopilot pid=${st.pid} was already stopped.`);
+  return 0;
+}
+
 export async function runAutopilotCommand({
   root,
   launcherPath,
@@ -406,6 +499,10 @@ export async function runAutopilotCommand({
   runStep = defaultRunStep,
   sleep = defaultSleep
 } = {}) {
+  const sub = String(args[0] ?? '').toLowerCase();
+  if (sub === 'start' || sub === 'status' || sub === 'logs' || sub === 'stop') {
+    return runAutopilotSubcommand({ action: sub, root, launcherPath, cwd, rest: args.slice(1) });
+  }
   const parsed = parseAutopilotArgs(args);
   if (parsed.error) { console.error(parsed.error); return 1; }
   const { opts } = parsed;

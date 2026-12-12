@@ -10,7 +10,9 @@ import {
   buildCustomHeaders,
   parseLauncherArgs,
   printLauncherHelp,
+  resolveProfileDir,
   runDoctorCommand,
+  syncManagedDir,
   runGatewayCommand,
   runSessionsCommand
 } from './lv24-gemini-ops.mjs';
@@ -59,7 +61,7 @@ if (!fs.existsSync(CLI)) {
   process.exit(1);
 }
 
-const PROFILE = path.join(ROOT, 'profiles', 'lv24', '.gemini');
+const PROFILE = resolveProfileDir(ROOT, process.env.LV24_GEMINI_PROFILE);
 const GEMINI_DIR = path.join(HOME, '.gemini');
 const GATEWAY_AUTH = { security: { auth: { selectedType: 'gateway', useExternal: true } } };
 
@@ -132,9 +134,9 @@ function syncProfile() {
   // next to AGENTS.md where it can confuse the context loader.
   const staleWorkspacePolicy = path.join(GEMINI_DIR, 'AGENTS.workspace.md');
   if (fs.existsSync(staleWorkspacePolicy)) fs.rmSync(staleWorkspacePolicy, { force: true });
-  copyDirIfExists(path.join(PROFILE, 'agents'), path.join(GEMINI_DIR, 'agents'));
-  copyDirIfExists(path.join(PROFILE, 'commands'), path.join(GEMINI_DIR, 'commands'));
-  copyDirIfExists(path.join(PROFILE, 'policies'), path.join(GEMINI_DIR, 'policies'));
+  syncManagedDir(path.join(PROFILE, 'agents'), path.join(GEMINI_DIR, 'agents'));
+  syncManagedDir(path.join(PROFILE, 'commands'), path.join(GEMINI_DIR, 'commands'));
+  syncManagedDir(path.join(PROFILE, 'policies'), path.join(GEMINI_DIR, 'policies'));
 }
 
 syncProfile();

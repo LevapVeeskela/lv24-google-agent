@@ -11,8 +11,11 @@ import {
   markTaskCompleted,
   parseAutopilotArgs,
   parseDurationSec,
+  isPidAlive,
   parseTaskChecklist,
-  runAutopilotCommand
+  readAutopilotState,
+  runAutopilotCommand,
+  writeAutopilotState
 } from '../bin/lv24-gemini-autopilot.mjs';
 
 const ndjsonMsg = (text, tools = 0) => {
@@ -180,3 +183,35 @@ test('markTaskCompleted handles shifted line indexes via expectedText fallback',
   const updated = markTaskCompleted(shifted, 1, 'Task A');
   assert.ok(updated.includes('Inserted note\n- [x] Task A\n- [ ] Task B\n'));
 });
+
+test('autopilot status, logs and stop manage background state safely', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lv24-ap-bg-'));
+  try {
+    assert.equal(readAutopilotState(dir), null);
+    assert.equal(isPidAlive(process.pid), true);
+    assert.equal(isPidAlive(99999999), false);
+
+    const logFile = path.join(dir, '.gagent', 'ap.log');
+    const reportFile = path.join(dir, '.gagent', 'ap.md');
+    fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    fs.writeFileSync(logFile, 'line-1\nline-2\nline-3\n', 'utf8');
+    fs.writeFileSync(reportFile, '# Report\n\n- **Status:** completed (tasks-finished)\n', 'utf8');
+    writeAutopilotState(dir, {
+      pid: 99999999,
+      session: 'bg-test',
+      mode: 'tasks',
+      logFile,
+      reportFile,
+      startedAt: '2026-12-12T00:00:00.000Z'
+    });
+    assert.equal(readAutopilotState(dir)?.session, 'bg-test');
+
+    assert.equal(await runAutopilotCommand({ root: dir, launcherPath: 'bin/lv24-gemini.mjs', cwd: dir, args: ['status', '--json'] }), 0);
+    assert.equal(await runAutopilotCommand({ root: dir, launcherPath: 'bin/lv24-gemini.mjs', cwd: dir, args: ['logs', '-n', '2', '--json'] }), 0);
+    assert.equal(await runAutopilotCommand({ root: dir, launcherPath: 'bin/lv24-gemini.mjs', cwd: dir, args: ['stop', '--json'] }), 0);
+    assert.ok(readAutopilotState(dir)?.stoppedAt);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+

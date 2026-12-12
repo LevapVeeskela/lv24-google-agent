@@ -55,7 +55,7 @@ export function parseLauncherArgs(rawArgs = [], envSession = '', envDevice = '')
 export function buildCustomHeaders(existing, sessionId, rdcDevice = null) {
   const drop = new Set(['x-lv24-session', 'x-lv24-rdc-device']);
   const kept = String(existing ?? '')
-    .split(',')
+    .split(/,\s*(?=[A-Za-z0-9-]+:)/)
     .map((value) => value.trim())
     .filter(Boolean)
     .filter((header) => !drop.has(header.split(':')[0].trim().toLowerCase()));
@@ -475,6 +475,31 @@ export async function runSessionsCommand({ root, port, probeGateway, args = [] }
   return 0;
 }
 
+/** Resolve active profile directory from LV24_GEMINI_PROFILE (lv24 | default | custom path). */
+export function resolveProfileDir(root, rawProfile = process.env.LV24_GEMINI_PROFILE) {
+  const name = String(rawProfile ?? '').trim();
+  if (!name || name === 'lv24') return path.join(root, 'profiles', 'lv24', '.gemini');
+  const named = path.join(root, 'profiles', name, '.gemini');
+  if (fs.existsSync(named)) return named;
+  return path.resolve(name);
+}
+
+/** Sync a managed profile subdirectory and prune stale files removed from source. */
+export function syncManagedDir(source, destination) {
+  if (!fs.existsSync(source)) return { copied: 0, pruned: 0 };
+  fs.mkdirSync(destination, { recursive: true });
+  const sourceEntries = new Set(fs.readdirSync(source));
+  let pruned = 0;
+  for (const existing of fs.readdirSync(destination)) {
+    if (!sourceEntries.has(existing)) {
+      fs.rmSync(path.join(destination, existing), { recursive: true, force: true });
+      pruned += 1;
+    }
+  }
+  fs.cpSync(source, destination, { recursive: true, force: true });
+  return { copied: sourceEntries.size, pruned };
+}
+
 export function printLauncherHelp() {
   console.log([
     'LV24 Gemini CLI launcher commands:',
@@ -484,7 +509,7 @@ export function printLauncherHelp() {
     '  lv24-gemini doctor [--json]          Check bundle, profile, MCP servers, gateway and Chrome CDP',
     '  lv24-gemini gateway <cmd> [--json]   Manage background gateway: start | status | stop | restart | logs [-n N]',
     '  lv24-gemini sessions <cmd> [--json]  Manage persisted chats: list | delete <id> | clear',
-    '  lv24-gemini autopilot [opts]         Autonomous multi-step loop (--tasks file.md OR --prompt "..." --interval 1h)',
+    '  lv24-gemini autopilot [cmd|opts]     Autonomous loop (--tasks/--prompt) or background: start | status | logs | stop',
     '  lv24-gemini help                     Show this LV24 launcher summary (use --help for Gemini CLI flags)'
   ].join('\n'));
 }
