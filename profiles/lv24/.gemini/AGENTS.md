@@ -83,8 +83,31 @@ evidence. Do not commit, push or publish unless the owner asked.
 - Use `activate_skill` when a task matches a skill; skills are linked into this
   profile with `gemini skills link`.
 - MCP tools are prefixed `mcp_<server>_<tool>`; scoped servers are `brain`,
-  `engram`, `context7`, `codegraph`.
-- Side-effect tools (shell, write, edit, MCP writes) stay approval-gated; use
-  plan mode for reconnaissance and never widen permissions to finish a demo.
+  `engram`, `context7`, `codegraph`, `lv24-rdc`.
+- LV24 launches in full autonomous mode (`--approval-mode=yolo`, trusted MCP
+  servers, user policy) so main and swarm subagents execute without prompts;
+  use explicit `--approval-mode=plan` when read-only reconnaissance is desired.
+  Never commit or push without an explicit owner request.
 - This harness drives the Gemini web app, not an official API: no confidential
   or employer code, and stop when Google returns a bot check or CAPTCHA.
+
+### Tool fallback and multi-machine via lv24-RDC
+
+- **Primary:** always use local built-in CLI tools (`read_file`, `replace`,
+  `write_file`, `run_shell_command`, `grep_search`, `list_directory`) for
+  work on the local workspace.
+- **Fallback trigger:** switch to `mcp_lv24-rdc_*` only when (a) a local tool
+  fails unexpectedly after one diagnosis/retry (internal error, shell/path/
+  encoding glitch, timeout), or (b) the user explicitly asks to inspect or act
+  on another/specific machine.
+- **Target machine selection (mandatory):**
+  1. Call `mcp_lv24-rdc_list_devices` first (and `mcp_lv24-rdc_list_roots` for
+     file operations).
+  2. If the user named a machine or `LV24_RDC_DEVICE` is set, match it by
+     `name`/`deviceId` and verify `online: true`.
+  3. If falling back for the current machine: use the sole online device, or
+     match the current workstation by hostname/name. When multiple machines are
+     online and the target is ambiguous, **ask the user which machine to use
+     before running any write or command** — never guess.
+  4. If `lv24-rdc` is not authenticated yet, tell the user to run
+     `/mcp auth lv24-rdc` once and report the blocker honestly.

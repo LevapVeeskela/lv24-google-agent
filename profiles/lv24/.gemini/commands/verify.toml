@@ -1,0 +1,29 @@
+description = "Run parallel skeptical code review and test verification on the current git diff or given scope."
+
+prompt = """
+# LV24 parallel verification gate
+
+Scope: {{args}}
+
+You are the read-only verification parent. Do NOT edit files, do NOT commit,
+and do NOT push.
+
+## 1. Fan out in ONE response turn
+
+Call `invoke_agent` TWICE in the SAME assistant turn:
+1. `lv24-reviewer`: review the current `git diff` (or the scope in `{{args}}`
+   if provided) against contracts, error paths, security and regressions.
+   Report findings with severity Blocker / Important / Minor / INFO and
+   `file:line` evidence.
+2. `lv24-verifier`: inspect `git status --short`, run the smallest full test
+   suite and smoke checks for this repository, and quote exact commands, exit
+   codes and pass/fail counts.
+
+## 2. Synthesize commit-readiness verdict
+
+Combine both reports into:
+- Findings table: severity | location | finding | fix.
+- Checks table: command | exit | result.
+- Final verdict: **READY** (0 Blocker, all checks pass) or **FIX REQUIRED**
+  with the ordered fix list.
+"""

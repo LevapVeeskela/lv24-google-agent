@@ -3,8 +3,18 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import {
+  buildCliArgs,
+  buildCustomHeaders,
+  parseLauncherArgs,
+  printLauncherHelp,
+  runDoctorCommand,
+  runGatewayCommand,
+  runSessionsCommand
+} from './lv24-gemini-ops.mjs';
+import { runAutopilotCommand } from './lv24-gemini-autopilot.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'gemini-cli', 'bundle', 'gemini.js');
@@ -14,21 +24,21 @@ const PORT = PORT_ENV ? Number(PORT_ENV) : 9778;
 const HOME = path.join(ROOT, '.gagent', 'gemini-cli-home');
 const LOG = path.join(ROOT, '.gagent', 'gemini-gateway.log');
 
-// One launcher process = one logical session. The header is the only
-// conversation handle when the gateway is shared, so keep the user's own
-// headers and append ours instead of replacing them.
-const sessionId = randomUUID();
-const sessionHeader = `X-LV24-Session: ${sessionId}`;
-const customHeaders = [
-  ...(process.env.GEMINI_CLI_CUSTOM_HEADERS || '')
-    .split(',')
-    .map((value) => value.trim())
-    .filter(Boolean)
-    // Exactly one session header per process: drop stale values from the
-    // inherited env, keep every other user-supplied header.
-    .filter((header) => header.split(':')[0].trim().toLowerCase() !== 'x-lv24-session'),
-  sessionHeader
-].join(', ');
+const rawArgv = process.argv.slice(2);
+const LAUNCHER_COMMANDS = new Set(['doctor', 'gateway', 'sessions', 'autopilot', 'help']);
+const launcherCommand = LAUNCHER_COMMANDS.has(rawArgv[0]) ? rawArgv[0] : null;
+const parsedArgs = launcherCommand
+  ? { sessionId: null, rdcDevice: null, forward: rawArgv, error: null }
+  : parseLauncherArgs(rawArgv, process.env.LV24_GEMINI_SESSION || '', process.env.LV24_RDC_DEVICE || '');
+if (parsedArgs.error) {
+  console.error(parsedArgs.error);
+  process.exit(1);
+}
+
+// One launcher process = one logical session (or named --session <id> to resume
+// an existing web chat stored on disk by the gateway).
+const sessionId = parsedArgs.sessionId || randomUUID();
+const customHeaders = buildCustomHeaders(process.env.GEMINI_CLI_CUSTOM_HEADERS || '', sessionId, parsedArgs.rdcDevice);
 
 // stdout is the stream-json bridge channel: diagnostics go to stderr only.
 if (process.env.LV24_GEMINI_DEBUG === '1') {
@@ -100,9 +110,15 @@ function syncProfile() {
   const profile = readJson(path.join(PROFILE, 'settings.json')) || {};
   const withAuth = mergeSettings(GATEWAY_AUTH, isPlainObject(current) ? current : {});
   const merged = mergeSettings(profile, withAuth);
-  // MCP servers are profile-owned: a server removed from the canonical profile
-  // must also disappear from the synced HOME, not linger as a stale entry.
+  // Profile-owned keys: MCP servers, MCP headless auto-allow, modelConfigs and
+  // autonomous folder-trust/yolo settings always stay in sync with the repo
+  // profile, while gateway auth and user-persisted model.name stay preserved.
   if (isPlainObject(profile.mcpServers)) merged.mcpServers = profile.mcpServers;
+  if (isPlainObject(profile.mcp)) merged.mcp = profile.mcp;
+  if (isPlainObject(profile.modelConfigs)) merged.modelConfigs = profile.modelConfigs;
+  if (isPlainObject(profile.security)) {
+    merged.security = mergeSettings(isPlainObject(merged.security) ? merged.security : {}, profile.security);
+  }
   const next = `${JSON.stringify(merged, null, 2)}\n`;
   let previous = '';
   try {
@@ -118,6 +134,7 @@ function syncProfile() {
   if (fs.existsSync(staleWorkspacePolicy)) fs.rmSync(staleWorkspacePolicy, { force: true });
   copyDirIfExists(path.join(PROFILE, 'agents'), path.join(GEMINI_DIR, 'agents'));
   copyDirIfExists(path.join(PROFILE, 'commands'), path.join(GEMINI_DIR, 'commands'));
+  copyDirIfExists(path.join(PROFILE, 'policies'), path.join(GEMINI_DIR, 'policies'));
 }
 
 syncProfile();
@@ -128,18 +145,22 @@ if (process.env.LV24_GEMINI_SYNC_ONLY === '1') {
   process.exit(0);
 }
 
+let portWaitTimer = null;
 function waitForPort(port, timeoutMs = 30000) {
   const started = Date.now();
   return new Promise((resolve, reject) => {
     const attempt = () => {
+      portWaitTimer = null;
+      if (shuttingDown) return;
       const socket = net.connect({ host: '127.0.0.1', port }, () => {
         socket.destroy();
         resolve();
       });
       socket.on('error', () => {
         socket.destroy();
+        if (shuttingDown) return;
         if (Date.now() - started > timeoutMs) reject(new Error(`Gateway did not start on port ${port}`));
-        else setTimeout(attempt, 300);
+        else portWaitTimer = setTimeout(attempt, 300);
       });
     };
     attempt();
@@ -194,6 +215,55 @@ async function probeGateway(port) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+if (launcherCommand === 'doctor') {
+  const code = await runDoctorCommand({
+    root: ROOT,
+    cliPath: CLI,
+    geminiDir: GEMINI_DIR,
+    logPath: LOG,
+    port: PORT,
+    probeGateway,
+    args: rawArgv.slice(1)
+  });
+  process.exit(code);
+}
+
+if (launcherCommand === 'gateway') {
+  const code = await runGatewayCommand({
+    root: ROOT,
+    gatewayPath: GATEWAY,
+    logPath: LOG,
+    port: PORT,
+    probeGateway,
+    args: rawArgv.slice(1)
+  });
+  process.exit(code);
+}
+
+if (launcherCommand === 'help') {
+  printLauncherHelp();
+  process.exit(0);
+}
+
+if (launcherCommand === 'sessions') {
+  const code = await runSessionsCommand({
+    root: ROOT,
+    port: PORT,
+    probeGateway,
+    args: rawArgv.slice(1)
+  });
+  process.exit(code);
+}
+
+if (launcherCommand === 'autopilot') {
+  const code = await runAutopilotCommand({
+    root: ROOT,
+    launcherPath: fileURLToPath(import.meta.url),
+    args: rawArgv.slice(1)
+  });
+  process.exit(code);
 }
 
 const probe = await probeGateway(PORT);
@@ -252,13 +322,23 @@ if (probe.state === 'ours') {
   });
 }
 
+function terminateChildTree(child) {
+  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === 'win32') {
+    spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    return;
+  }
+  try { child.kill('SIGTERM'); } catch {}
+}
+
 let cli = null;
 let shuttingDown = false;
 async function shutdown(code = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
-  try { if (cli) cli.kill(); } catch {}
-  try { if (gateway) gateway.kill(); } catch {}
+  if (portWaitTimer) { clearTimeout(portWaitTimer); portWaitTimer = null; }
+  terminateChildTree(cli);
+  terminateChildTree(gateway);
   try { logStream?.end(); } catch {}
   await new Promise((resolve) => setTimeout(resolve, 300));
   process.exit(code);
@@ -293,10 +373,19 @@ try {
   await shutdown(1);
 }
 
-cli = spawn(process.execPath, [CLI, ...process.argv.slice(2)], {
+const cliArgs = buildCliArgs(parsedArgs.forward, process.env.LV24_GEMINI_APPROVAL_MODE ?? 'yolo');
+if (parsedArgs.sessionId) {
+  console.error(`Session: ${sessionId}`);
+}
+if (parsedArgs.rdcDevice) {
+  console.error(`RDC device: ${parsedArgs.rdcDevice}`);
+}
+
+cli = spawn(process.execPath, [CLI, ...cliArgs], {
   cwd: process.cwd(),
   env: {
     ...process.env,
+    ...(parsedArgs.rdcDevice ? { LV24_RDC_DEVICE: parsedArgs.rdcDevice } : {}),
     GEMINI_CLI_HOME: HOME,
     GOOGLE_GEMINI_BASE_URL: `http://127.0.0.1:${PORT}`,
     GEMINI_API_KEY: 'dummy',

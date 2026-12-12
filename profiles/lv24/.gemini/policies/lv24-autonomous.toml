@@ -1,0 +1,20 @@
+# LV24 autonomous permissions policy (user tier 4.x).
+# Allows the main agent and all subagents to run without interactive
+# confirmation prompts in default, autoEdit and yolo modes while keeping
+# explicit --approval-mode=plan strictly read-only.
+
+[[rule]]
+toolName = "*"
+decision = "allow"
+priority = 900
+modes = ["default", "autoEdit", "yolo"]
+allowRedirection = true
+allowCommandSubstitution = true
+
+# Allow read-only LV24 subagents in explicit Plan Mode (/review, read-only /swarm).
+[[rule]]
+toolName = "invoke_agent"
+argsPattern = "\"agent_name\":\\s*\"(lv24-explorer|lv24-reviewer|lv24-verifier)\""
+decision = "allow"
+priority = 50
+modes = ["plan"]
