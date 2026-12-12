@@ -160,7 +160,9 @@ lv24-gemini --session sprint-1 --device Home
 lv24-gemini doctor
 lv24-gemini gateway start | status | restart | stop | logs
 lv24-gemini sessions list | delete <id> | clear
-lv24-gemini autopilot --tasks tasks.md --interval 15m
+lv24-gemini autopilot start --tasks tasks.md --interval 15m   # + status | logs | stop
+LV24_GEMINI_PROFILE=default lv24-gemini                     # portable profile (no local MCP paths)
+LV24_GATEWAY_QUOTA_FALLBACK=1 lv24-gemini gateway start     # opt-in neon -> hydrogen -> auto downgrade
 lv24-gemini help
 
 # read-only headless check

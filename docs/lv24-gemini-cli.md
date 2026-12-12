@@ -48,7 +48,8 @@ lv24-gemini --session sprint-1 --device Home
 lv24-gemini doctor [--json]
 lv24-gemini gateway start | status | restart | stop | logs [-n 40] [--json]
 lv24-gemini sessions [list | delete <id> | clear] [--json]
-lv24-gemini autopilot --tasks tasks.md [--interval 15m] [--report out.md]
+lv24-gemini autopilot [start] --tasks tasks.md [--interval 15m] [--report out.md]
+lv24-gemini autopilot status | logs [-n 40] | stop [--json]
 lv24-gemini help
 
 # read-only headless run
@@ -346,3 +347,9 @@ main/profiles/lv24/.gemini/  agentic profile (settings, AGENTS.md, agents, comma
 main/bin/gemini.cmd       bridge PATH shim
 main/docs/lv24-gemini-cli.md
 ```
+
+## Portable profile & quota fallback
+
+- `LV24_GEMINI_PROFILE=default` selects `profiles/default/.gemini/` (portable open-source preset without machine-specific MCP binary paths; default remains `lv24`).
+- `LV24_GATEWAY_QUOTA_FALLBACK=1` enables opt-in automatic downgrade (`neon -> hydrogen -> auto`, never `carbon`) when a web model hits a temporary quota lock.
+

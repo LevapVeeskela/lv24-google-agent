@@ -29,5 +29,22 @@
   "license": "MIT",
   "dependencies": {
     "node-html-parser": "^9.0.17"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LevapVeeskela/lv24-google-agent.git"
+  },
+  "homepage": "https://github.com/LevapVeeskela/lv24-google-agent#readme",
+  "bugs": {
+    "url": "https://github.com/LevapVeeskela/lv24-google-agent/issues"
+  },
+  "keywords": [
+    "gemini",
+    "gemini-cli",
+    "google-ai-mode",
+    "chrome-cdp",
+    "mcp",
+    "ai-agent",
+    "cli"
+  ]
 }

@@ -1,0 +1,177 @@
+{
+  "mcpServers": {},
+  "mcp": {
+    "autoAllowInHeadless": true
+  },
+  "security": {
+    "folderTrust": {
+      "enabled": false
+    },
+    "disableYoloMode": false
+  },
+  "context": {
+    "fileName": [
+      "AGENTS.md"
+    ]
+  },
+  "experimental": {
+    "enableAgents": true,
+    "dynamicModelConfiguration": true
+  },
+  "model": {
+    "name": "lv24-neon"
+  },
+  "modelConfigs": {
+    "modelDefinitions": {
+      "lv24-auto": {
+        "displayName": "LV24 Auto (adaptive)",
+        "tier": "auto",
+        "isPreview": false,
+        "isVisible": true,
+        "dialogDescription": "Gemini web Auto: the app picks the model per prompt.",
+        "features": {
+          "thinking": true,
+          "multimodalToolUse": false
+        }
+      },
+      "lv24-hydrogen": {
+        "displayName": "LV24 Hydrogen (fast)",
+        "tier": "flash",
+        "isPreview": false,
+        "isVisible": true,
+        "dialogDescription": "Gemini web Hydrogen: fast, everyday work.",
+        "features": {
+          "thinking": false,
+          "multimodalToolUse": false
+        }
+      },
+      "lv24-neon": {
+        "displayName": "LV24 Neon (deep)",
+        "tier": "pro",
+        "isPreview": false,
+        "isVisible": true,
+        "dialogDescription": "Gemini web Neon: deeper analysis; the usual default.",
+        "features": {
+          "thinking": true,
+          "multimodalToolUse": false
+        }
+      },
+      "lv24-flash": {
+        "displayName": "LV24 Flash-Lite (account)",
+        "tier": "flash-lite",
+        "isPreview": false,
+        "isVisible": false,
+        "dialogDescription": "Gemini web Flash-Lite: account-dependent.",
+        "features": {
+          "thinking": false,
+          "multimodalToolUse": false
+        }
+      },
+      "auto": {
+        "tier": "auto",
+        "isPreview": false,
+        "isVisible": false
+      },
+      "gemini-3.1-flash-lite": {
+        "tier": "flash-lite",
+        "family": "gemini-3",
+        "isPreview": false,
+        "isVisible": false
+      },
+      "gemini-3.5-flash-lite": {
+        "tier": "flash-lite",
+        "family": "gemini-3",
+        "isPreview": false,
+        "isVisible": false
+      },
+      "gemini-3.1-pro-preview": {
+        "tier": "pro",
+        "family": "gemini-3",
+        "isPreview": true,
+        "isVisible": false
+      },
+      "gemini-3-pro-preview": {
+        "tier": "pro",
+        "family": "gemini-3",
+        "isPreview": true,
+        "isVisible": false
+      },
+      "gemini-3-flash-preview": {
+        "tier": "flash",
+        "family": "gemini-3",
+        "isPreview": true,
+        "isVisible": false
+      },
+      "gemini-3.5-flash": {
+        "tier": "flash",
+        "family": "gemini-3",
+        "isPreview": false,
+        "isVisible": false
+      },
+      "gemini-3.8-flash": {
+        "tier": "flash",
+        "family": "gemini-3",
+        "isPreview": false,
+        "isVisible": false
+      },
+      "gemini-2.5-pro": {
+        "tier": "pro",
+        "family": "gemini-2.5",
+        "isPreview": false,
+        "isVisible": false
+      },
+      "gemini-2.5-flash": {
+        "tier": "flash",
+        "family": "gemini-2.5",
+        "isPreview": false,
+        "isVisible": false
+      },
+      "gemini-2.5-flash-lite": {
+        "tier": "flash-lite",
+        "family": "gemini-2.5",
+        "isPreview": false,
+        "isVisible": false
+      },
+      "gemma-4-31b-it": {
+        "tier": "custom",
+        "family": "gemma-4",
+        "isPreview": false,
+        "isVisible": false
+      },
+      "gemma-4-26b-a4b-it": {
+        "tier": "custom",
+        "family": "gemma-4",
+        "isPreview": false,
+        "isVisible": false
+      }
+    }
+  },
+  "agents": {
+    "overrides": {
+      "lv24-explorer": {
+        "runConfig": {
+          "maxTurns": 40,
+          "maxTimeMinutes": 10
+        }
+      },
+      "lv24-reviewer": {
+        "runConfig": {
+          "maxTurns": 30,
+          "maxTimeMinutes": 10
+        }
+      },
+      "lv24-verifier": {
+        "runConfig": {
+          "maxTurns": 30,
+          "maxTimeMinutes": 10
+        }
+      },
+      "lv24-implementer": {
+        "runConfig": {
+          "maxTurns": 40,
+          "maxTimeMinutes": 15
+        }
+      }
+    }
+  }
+}
