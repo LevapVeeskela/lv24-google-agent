@@ -323,7 +323,7 @@ export function clampTimeout(value) {
 
 /** Kill a child process and its descendants by exact PID (no wildcards). */
 function killProcessTree(child) {
-  if (!child || !child.pid) return;
+  if (!child || !child.pid || child.exitCode !== null || child.signalCode !== null) return;
   if (process.platform === 'win32') {
     try {
       spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {

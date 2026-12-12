@@ -2315,6 +2315,9 @@ export async function activateGeminiTarget(cdp, options = {}) {
 
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     await cdp.call('Page.bringToFront').catch(() => {});
+    // Keep document.visibilityState === "visible" and document.hasFocus() === true
+    // even when Chrome is occluded or the workstation screen is locked.
+    await cdp.call('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
 
     if (targetId && browserWebSocketUrl) {
       let browser = null;
@@ -3162,7 +3165,8 @@ export async function askGemini(prompt, options = {}) {
     glic = DEFAULT_GEMINI_GLIC,
     timeoutMs = 120000,
     filePaths = [],
-    lang = 'ru'
+    lang = 'ru',
+    withUiLock = null
   } = options;
 
   const text = String(prompt ?? '').trim();
@@ -3200,22 +3204,35 @@ export async function askGemini(prompt, options = {}) {
     warnings.push('File attachments are not supported by the Gemini DOM backend yet; the prompt was sent without files.');
   }
 
-  await ensureGeminiPage(cdp, { lang });
+  const runForeground = typeof withUiLock === 'function' ? withUiLock : (fn) => fn();
+  const { selection, effectiveLevel, baselineAnswer, baselineCount, baselineText } = await runForeground(async () => {
+    await ensureGeminiPage(cdp, { lang });
+    if (typeof withUiLock === 'function' && cdp?.geminiTargetId && cdp?.geminiBrowserWs) {
+      await activateGeminiTarget(cdp, { retries: 1 });
+    }
 
-  const selection = await selectModel({ cdp, model });
-  const reasoningResult = glic
-    ? await applyReasoningLevel(cdp, requestedLevel)
-    : { present: false, level: null, enabled: false, changed: false, kind: null };
-  const effectiveLevel = reasoningResult.present ? reasoningResult.level : null;
+    const sel = await selectModel({ cdp, model });
+    const reasoningResult = glic
+      ? await applyReasoningLevel(cdp, requestedLevel)
+      : { present: false, level: null, enabled: false, changed: false, kind: null };
+    const level = reasoningResult.present ? reasoningResult.level : null;
 
-  const baselineUserQueries = await readUserQueries(cdp);
-  await waitForAnswerIdle(cdp);
-  const baselineAnswer = await readAnswerSnapshot(cdp);
-  const baselineCount = Number(baselineAnswer?.count ?? 0);
-  const baselineText = String(baselineAnswer?.text ?? '');
+    const baselineUserQueries = await readUserQueries(cdp);
+    await waitForAnswerIdle(cdp);
+    const baseAnswer = await readAnswerSnapshot(cdp);
+    const baseCount = Number(baseAnswer?.count ?? 0);
+    const baseText = String(baseAnswer?.text ?? '');
 
-  await typePrompt(cdp, text);
-  await submitPrompt(cdp, { baselineUserQueries: Number(baselineUserQueries?.count ?? 0) });
+    await typePrompt(cdp, text);
+    await submitPrompt(cdp, { baselineUserQueries: Number(baselineUserQueries?.count ?? 0) });
+    return {
+      selection: sel,
+      effectiveLevel: level,
+      baselineAnswer: baseAnswer,
+      baselineCount: baseCount,
+      baselineText: baseText
+    };
+  });
 
   const deadline = Date.now() + timeoutMs;
   let stability = { text: null, since: 0, stableMs: 0 };
@@ -3230,6 +3247,9 @@ export async function askGemini(prompt, options = {}) {
       snapshot = await readAnswerSnapshot(cdp);
       consecutiveErrors = 0;
     } catch (error) {
+      if (/CDP (?:connection closed|WebSocket)|WebSocket is not open|Target closed/i.test(String(error?.message ?? ''))) {
+        throw error;
+      }
       // A navigation or a re-render can destroy the execution context once.
       consecutiveErrors += 1;
       if (consecutiveErrors >= 5) throw error;

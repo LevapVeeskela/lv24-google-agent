@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { CdpClient } from '../src/cdp.mjs';
 import {
   DEFAULT_GEMINI_GLIC,
   DEFAULT_GEMINI_PORT,
@@ -1004,6 +1005,10 @@ test('activateGeminiTarget uses browser Target.activateTarget and verifies focus
   const result = await activateGeminiTarget(page, { browserFactory: () => browser });
   assert.equal(result.visibility, 'visible');
   assert.deepEqual(pageCalls[0], { method: 'Page.bringToFront', params: {} });
+  assert.deepEqual(pageCalls[1], {
+    method: 'Emulation.setFocusEmulationEnabled',
+    params: { enabled: true }
+  });
   assert.deepEqual(browserCalls[0], {
     method: 'Target.activateTarget',
     params: { targetId: 'target-1' }
@@ -1306,4 +1311,132 @@ test('answer snapshot reports login walls from the host and visible dialogs only
     true
   );
   assert.equal(answerSnapshotFixture({ answer: 'готово' }).loginRequired, false);
+});
+
+test('extractAnswerFromHtml preserves exact indentation and entities inside fenced json tool calls', () => {
+  const html = `
+    <model-response><message-content>
+      <pre><code class="language-json">{&quot;tool_calls&quot;:[{&quot;name&quot;:&quot;replace&quot;,&quot;args&quot;:{&quot;file_path&quot;:&quot;src/a.mjs&quot;,&quot;old_string&quot;:&quot;  if (x &lt; 1 &amp;&amp; y &gt; 2) {\\n    return x;\\n  }&quot;,&quot;new_string&quot;:&quot;  if (x &lt;= 1 &amp;&amp; y &gt;= 2) {\\n    return y;\\n  }&quot;}}]}</code></pre>
+    </message-content></model-response>`;
+  const answer = extractAnswerFromHtml(html);
+  const match = answer.match(/```json\n([\s\S]+?)\n```/);
+  assert.ok(match, `expected fenced json block, got: ${answer}`);
+  const parsed = JSON.parse(match[1]);
+  assert.equal(parsed.tool_calls[0].args.old_string, '  if (x < 1 && y > 2) {\n    return x;\n  }');
+  assert.equal(parsed.tool_calls[0].args.new_string, '  if (x <= 1 && y >= 2) {\n    return y;\n  }');
+});
+
+test('CdpClient rejects in-flight and subsequent calls when the WebSocket closes', async () => {
+  class FakeSocket {
+    constructor() {
+      this.OPEN = 1;
+      this.readyState = 1;
+    }
+    send() {}
+    close() {
+      this.readyState = 3;
+      this.onclose?.();
+    }
+  }
+  const client = new CdpClient('ws://127.0.0.1:9666/devtools/page/1', FakeSocket);
+  assert.equal(client.isOpen(), true);
+  const inflight = client.call('Runtime.evaluate', { expression: '1+1' });
+  client.ws.onclose();
+  await assert.rejects(inflight, /CDP connection closed/);
+  assert.equal(client.isOpen(), false);
+  await assert.rejects(client.call('Runtime.evaluate', { expression: '1+1' }), /not open/);
+});
+
+test('askGemini runs foreground setup inside withUiLock and polls answer outside it', async () => {
+  let lockHeld = false;
+  let lockCalls = 0;
+  let answerPollsOutsideLock = 0;
+  let answerCalls = 0;
+  let typed = false;
+  const chatUrl = GEMINI_APP_URL + '/111';
+  const host = new URL(GEMINI_APP_URL).hostname;
+  const cdp = {
+    call: async (method, params) => {
+      if (method === 'Input.insertText') {
+        typed = true;
+        return {};
+      }
+      if (method === 'Input.dispatchKeyEvent' && params?.key === 'Enter') {
+        typed = false;
+        return {};
+      }
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression ?? '');
+        if (expr.includes('hasModelButton')) {
+          return { result: { value: { url: chatUrl, host, hasChat: true, loginRequired: false, consentRequired: false } } };
+        }
+        if (expr.includes('gem-menu-item') && expr.includes('reasoning')) {
+          return {
+            result: {
+              value: {
+                button: { found: true, text: 'Глубокий анализ', ariaLabel: 'Глубокий анализ' },
+                items: [{ text: 'Глубокий анализ 4 Neon', role: 'menuitemradio', ariaChecked: 'true', ariaDisabled: 'false', modeId: 'neon', hasLock: false }]
+              }
+            }
+          };
+        }
+        if (expr.includes('user-query')) return { result: { value: { count: 0, lastText: '' } } };
+        if (expr.includes('stopButtons')) {
+          answerCalls += 1;
+          if (!lockHeld) answerPollsOutsideLock += 1;
+          const ready = !lockHeld;
+          return {
+            result: {
+              value: {
+                url: chatUrl,
+                title: 'Gemini',
+                count: ready ? 1 : 0,
+                text: ready ? 'ok-answer' : '',
+                html: ready ? '<model-response><message-content><p>ok-answer</p></message-content></model-response>' : '',
+                busy: false,
+                loginRequired: false
+              }
+            }
+          };
+        }
+        if (expr.includes('visibilityState') && expr.includes('hasFocus')) {
+          return { result: { value: { visibility: 'visible', hasFocus: true, found: true, editable: true, visible: true, focused: true } } };
+        }
+        if (expr.includes('ql-editor')) {
+          return { result: { value: { found: true, text: typed ? 'hello world' : '' } } };
+        }
+        return { result: { value: [] } };
+      }
+      return {};
+    }
+  };
+  const res = await askGemini('hello world', {
+    cdp,
+    model: 'neon',
+    timeoutMs: 5000,
+    withUiLock: async (fn) => {
+      lockCalls += 1;
+      lockHeld = true;
+      try {
+        return await fn();
+      } finally {
+        lockHeld = false;
+      }
+    }
+  });
+  assert.equal(lockCalls, 1);
+  assert.equal(lockHeld, false);
+  assert.ok(answerPollsOutsideLock >= 1);
+  assert.equal(res.answer, 'ok-answer');
+});
+
+test('CdpClient ignores malformed JSON frames without crashing ws.onmessage', async () => {
+  class FakeSocket {
+    constructor() { this.OPEN = 1; this.readyState = 1; }
+    send() {}
+    close() { this.readyState = 3; this.onclose?.(); }
+  }
+  const client = new CdpClient('ws://127.0.0.1:9666/devtools/page/2', FakeSocket);
+  assert.doesNotThrow(() => client.ws.onmessage({ data: '{not valid json' }));
+  client.close();
 });
